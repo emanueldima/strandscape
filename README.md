@@ -84,6 +84,9 @@ Thin, unlabeled contours mark every 1,000 meters above sea level. Marching trian
 interpolates crossings on the rendered faces; a small offset avoids depth flicker.
 Contours sit below lake fills. Terrain is always visible, without a toggle.
 Geography caches the last bounds and contour interval across scene rebuilds.
+The temporary world preview spans all longitudes and latitudes. It takes every sixth
+elevation row and column at load time, producing a 361 × 181 grid at 1° spacing.
+All terrain and draped layers use this grid; the source file is unchanged.
 
 `data/terrain.bin` derives from GMT's
 [10-arc-minute, gridline-registered Earth Relief grid](https://oceania.generic-mapping-tools.org/server/earth/earth_relief/earth_relief_10m_g.grd),
@@ -105,8 +108,8 @@ Source SHA-256: `4b64b4dd46d26d07c8542a46edec205c08a7b248ac8ab53610407ae4ebf2af5
 
 No modern political borders or background settlements are included. These layers
 are a baseline, not a reconstruction of historical geography.
-The initial view looks straight down, with north at the top, and fits all timeline
-locations with padding above the HUD timeline.
+The initial view looks straight down, with north at the top, and temporarily fits
+the whole world above the HUD timeline.
 Longitude and latitude determine horizontal position; elapsed time determines
 height across a shallow 0.9-unit span. Place names sit on the map; 3D events use
 shaded sphere impostors with surface depth and ray–sphere picking, without labels.
@@ -133,6 +136,8 @@ and `config/light.json`; each declares its `kind`, palette, and opacity.
 Colors use sRGB `#RRGGBB` or `#RRGGBBAA` notation.
 `layout.map.terrain` sets `elevation_scale` (world units per meter), `shading`
 (0–1), `contour_interval` (meters), and `contour_width` (world units).
+`sample_step` selects every Nth row and column; it must divide both grid spans.
+It is temporarily 6 for the world preview; 1 restores the source resolution.
 The initial scale is 0.02 world units per kilometer; the bundled relief remains
 below the earliest events. Theme `colors.contour` controls contour color.
 `layout.map.coastline_width` sets coastline thickness; theme `opacity.places`

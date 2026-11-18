@@ -98,11 +98,12 @@ fn compose(dataset: &Dataset, config: &Config<'_>) -> Result<Composition, Compos
     let map = if places.is_empty() {
         None
     } else {
+        // Temporarily seed the full world instead of inferring the event extent.
         let mut bounds = Bounds {
-            west: f64::INFINITY,
-            east: f64::NEG_INFINITY,
-            south: f64::INFINITY,
-            north: f64::NEG_INFINITY,
+            west: -180.0,
+            east: 180.0,
+            south: -90.0,
+            north: 90.0,
         };
         for place in places.values() {
             bounds.west = bounds.west.min(place.longitude);
@@ -117,6 +118,7 @@ fn compose(dataset: &Dataset, config: &Config<'_>) -> Result<Composition, Compos
         bounds.east = (bounds.east + longitude_margin).min(180.0);
         bounds.south = (bounds.south - latitude_margin).max(-90.0);
         bounds.north = (bounds.north + latitude_margin).min(90.0);
+
         let layers = geography::build(
             config.geography,
             [bounds.west, bounds.south, bounds.east, bounds.north],
@@ -983,6 +985,15 @@ mod tests {
         let map = composition.map.unwrap();
         assert_eq!(map.markers.len(), 9);
         assert!(map.bounds.west < -74.67 && map.bounds.east > 14.44);
+        assert_eq!(
+            [
+                map.bounds.west,
+                map.bounds.south,
+                map.bounds.east,
+                map.bounds.north
+            ],
+            [-180.0, -90.0, 180.0, 90.0]
+        );
         assert!(
             composition
                 .strand
@@ -1055,6 +1066,12 @@ mod tests {
             lakes: include_bytes!("../data/lakes.geojson"),
             rivers: include_bytes!("../data/rivers.geojson"),
             terrain: include_bytes!("../data/terrain.bin"),
+            sample_step: config::load(config::Kind::Dark)
+                .unwrap()
+                .layout
+                .map
+                .terrain
+                .sample_step,
         })
         .unwrap()
     }

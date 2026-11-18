@@ -1,6 +1,14 @@
 # Changelog
 
+## 2026-11-18
+
+- Request: speed up disc rendering by replacing 24-triangle fans with shader-clipped quads.
+- Renderer emits two triangles per disc through the existing plane pipeline, preserving depth, transparency, and layer ordering. Added transformed disc coverage checks; updated the world buffer budget calculation.
+
 ## 2026-11-17
+
+- Request: temporarily show the whole world using every sixth elevation row and column.
+- Added a validated terrain sampling step through configuration, app, and geography. The unchanged 10-arc-minute source becomes a 361 × 181 grid at load time; all terrain and draped layers share it. Composer temporarily uses global bounds. Added sampling/alignment and drawing-buffer capacity regressions.
 
 - Request: halve coastline thickness, use translucent place discs, bring names closer on their right, and keep places/names above elevations.
 - Added a world-positioned overlay layer with matching picking priority. Renderer draws world, alpha-blended places/names, then HUD; text batches follow the same layer order. Coastlines now have independent half-width configuration, place discs use 50% theme opacity, and label spacing is reduced. Added styling, projection, layering, and picking regressions.

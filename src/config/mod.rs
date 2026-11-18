@@ -37,6 +37,7 @@ pub(crate) struct Map {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Terrain {
+    pub(crate) sample_step: usize,
     pub(crate) elevation_scale: f32,
     pub(crate) shading: f32,
     pub(crate) contour_interval: f64,
@@ -160,6 +161,9 @@ fn parse(json: &str, kind: Kind) -> Result<Config, ConfigError> {
     if layout.timeline.label_limit == 0 {
         return Err(ConfigError::Layout("timeline.label_limit"));
     }
+    if layout.map.terrain.sample_step == 0 {
+        return Err(ConfigError::Layout("map.terrain.sample_step"));
+    }
     if !layout.map.terrain.shading.is_finite() || !(0.0..=1.0).contains(&layout.map.terrain.shading)
     {
         return Err(ConfigError::Layout("map.terrain.shading"));
@@ -227,6 +231,7 @@ mod tests {
             ));
         }
         for (field, value) in [
+            ("sample_step", serde_json::json!(0)),
             ("elevation_scale", serde_json::json!(0)),
             ("contour_interval", serde_json::json!(0)),
             ("contour_width", serde_json::json!(-1)),

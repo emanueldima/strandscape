@@ -60,6 +60,7 @@ impl App {
             lakes: include_bytes!("../data/lakes.geojson"),
             rivers: include_bytes!("../data/rivers.geojson"),
             terrain: include_bytes!("../data/terrain.bin"),
+            sample_step: settings.layout.map.terrain.sample_step,
         })?;
         let size = (Vec2::new(viewport.width as f32, viewport.height as f32)
             / viewport.scale_factor as f32)

@@ -79,7 +79,7 @@ impl Gpu {
                     buffers: &[wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<PlaneVertex>() as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4],
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x2],
                     }],
                 },
                 fragment: Some(wgpu::FragmentState {

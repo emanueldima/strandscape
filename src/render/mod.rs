@@ -5,7 +5,7 @@ mod tube;
 
 use {
     crate::{
-        scene::{Item, Scene, Space, Tube},
+        scene::{Dot, Item, Scene, Space, Tube},
         text::{FontError, FontSystem, GlyphImage, GlyphKey, TextLayout},
     },
     bytemuck::{Pod, Zeroable},
@@ -108,6 +108,7 @@ impl Renderer {
                         list.planes[Layer::World as usize].push(PlaneVertex {
                             position: (clip_from_world * point.extend(1.0)).to_array(),
                             color: mesh.color,
+                            circle: [0.0; 2],
                         });
                     }
                 }
@@ -126,30 +127,15 @@ impl Renderer {
                                         .extend(1.0))
                                 .to_array(),
                                 color: plane.color,
+                                circle: [0.0; 2],
                             },
                         );
                     }
                 }
                 Item::Dot(dot) => {
                     let clip_from_local = dot.transform.clip_from_local(clip_from_world, viewport);
-                    // Round markers share the plane pipeline through a triangle fan.
-                    for segment in 0..DOT_SEGMENTS {
-                        let angle = segment as f32 * std::f32::consts::TAU / DOT_SEGMENTS as f32;
-                        let next =
-                            (segment + 1) as f32 * std::f32::consts::TAU / DOT_SEGMENTS as f32;
-                        for point in [
-                            Vec3::ZERO,
-                            Vec3::new(angle.cos(), angle.sin(), 0.0) * dot.radius,
-                            Vec3::new(next.cos(), next.sin(), 0.0) * dot.radius,
-                        ] {
-                            list.planes[Layer::from(dot.transform.space) as usize].push(
-                                PlaneVertex {
-                                    position: (clip_from_local * point.extend(1.0)).to_array(),
-                                    color: dot.color,
-                                },
-                            );
-                        }
-                    }
+                    list.planes[Layer::from(dot.transform.space) as usize]
+                        .extend(dot_vertices(dot, clip_from_local));
                 }
                 Item::Sphere(sphere) => {
                     list.spheres.extend(sphere::build(sphere, clip_from_world));
@@ -250,6 +236,7 @@ struct TextDraw {
 struct PlaneVertex {
     position: [f32; 4],
     color: [f32; 4],
+    circle: [f32; 2],
 }
 
 const QUAD: [[f32; 2]; 6] = [
@@ -260,8 +247,6 @@ const QUAD: [[f32; 2]; 6] = [
     [0.5, 0.5],
     [-0.5, 0.5],
 ];
-
-const DOT_SEGMENTS: usize = 24;
 
 fn sort_tubes(tubes: &mut [&Tube], clip_from_world: Mat4) {
     // Blend far tubes first, using view depth rather than distance from the eye.
@@ -283,9 +268,102 @@ fn sort_text(runs: &mut [TextDraw]) {
     });
 }
 
+fn dot_vertices(dot: &Dot, clip_from_local: Mat4) -> [PlaneVertex; 6] {
+    // A covering quad replaces the fan; the shader removes its corners.
+    QUAD.map(|[x, y]| PlaneVertex {
+        position: (clip_from_local
+            * Vec3::new(x * dot.radius * 2.0, y * dot.radius * 2.0, 0.0).extend(1.0))
+        .to_array(),
+        color: dot.color,
+        circle: [x * 2.0, y * 2.0],
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use {
+        super::*,
+        crate::{composer, config, events, geography, text::FontId},
+    };
+
+    #[test]
+    fn world_fits_vertex_buffer() {
+        let settings = config::load(config::Kind::Light).unwrap();
+        let geography = geography::Dataset::parse(geography::Sources {
+            coastlines: include_bytes!("../../data/coastlines.geojson"),
+            land: include_bytes!("../../data/land.geojson"),
+            lakes: include_bytes!("../../data/lakes.geojson"),
+            rivers: include_bytes!("../../data/rivers.geojson"),
+            terrain: include_bytes!("../../data/terrain.bin"),
+            sample_step: settings.layout.map.terrain.sample_step,
+        })
+        .unwrap();
+        let dataset = events::Dataset::parse(include_bytes!("../../data/einstein.json")).unwrap();
+        let output = composer::build(
+            &dataset,
+            &composer::Config {
+                settings: &settings,
+                selected: None,
+                geography: &geography,
+                font: FontId(0),
+                viewport: Vec2::new(1280.0, 850.0),
+                timeline_offset: 0.0,
+            },
+        )
+        .unwrap();
+
+        // Check the upload budget without allocating the full expanded drawing buffer.
+        let vertices: usize = output
+            .scene
+            .items
+            .iter()
+            .map(|item| match item {
+                Item::Mesh(mesh) => mesh.triangles.len() * 3,
+                Item::Plane(plane) if plane.color[3] > 0.0 => QUAD.len(),
+                Item::Dot(dot) => dot_vertices(dot, Mat4::IDENTITY).len(),
+                _ => 0,
+            })
+            .sum();
+        let bytes = vertices * std::mem::size_of::<PlaneVertex>();
+        let limit = wgpu::Limits::downlevel_webgl2_defaults().max_buffer_size;
+        assert!(
+            bytes as u64 <= limit,
+            "world vertex buffer needs {bytes} bytes; limit is {limit}"
+        );
+    }
+
+    #[test]
+    fn dots_use_covering_quads() {
+        let dot = Dot {
+            transform: crate::scene::Transform {
+                space: Space::Overlay,
+                translation: Vec3::new(2.0, 3.0, 4.0),
+                rotation: glam::Quat::from_rotation_x(0.7),
+                scale: Vec3::ONE,
+            },
+            radius: 0.08,
+            color: [0.2, 0.3, 0.4, 0.5],
+        };
+        for space in [Space::World, Space::Overlay, Space::Hud] {
+            let transform = crate::scene::Transform {
+                space,
+                ..dot.transform
+            };
+            let clip = transform.clip_from_local(
+                Mat4::perspective_rh(0.8, 1.5, 0.1, 100.0),
+                Vec2::new(1280.0, 850.0),
+            );
+            let vertices = dot_vertices(&dot, clip);
+            assert_eq!(vertices.len(), 6);
+            for (vertex, [x, y]) in vertices.iter().zip(QUAD) {
+                let expected =
+                    clip * Vec3::new(x * dot.radius * 2.0, y * dot.radius * 2.0, 0.0).extend(1.0);
+                assert!(glam::Vec4::from_array(vertex.position).abs_diff_eq(expected, 0.00001));
+                assert_eq!(vertex.circle, [x * 2.0, y * 2.0]);
+                assert_eq!(vertex.color, dot.color);
+            }
+        }
+    }
 
     #[test]
     fn tube_order_follows_camera() {

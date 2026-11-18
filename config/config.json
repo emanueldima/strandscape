@@ -13,6 +13,7 @@
       "coastline_width": 0.0125,
       "river_width": 0.0125,
       "terrain": {
+        "sample_step": 3,
         "elevation_scale": 0.00002,
         "shading": 0.35,
         "contour_interval": 1000.0,

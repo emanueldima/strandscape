@@ -10,7 +10,7 @@ pub(super) struct Dataset {
 }
 
 impl Dataset {
-    pub(super) fn parse(bytes: &[u8]) -> Result<Self, DataError> {
+    pub(super) fn parse(bytes: &[u8], sample_step: usize) -> Result<Self, DataError> {
         if bytes.len() < HEADER_LENGTH || &bytes[..8] != b"STRDEM01" {
             return Err(DataError::InvalidTerrain);
         }
@@ -22,6 +22,9 @@ impl Dataset {
         let count = columns.checked_mul(rows);
         if columns < 2
             || rows < 2
+            || sample_step == 0
+            || !(columns - 1).is_multiple_of(sample_step)
+            || !(rows - 1).is_multiple_of(sample_step)
             || count
                 .and_then(|n| n.checked_mul(2))
                 .and_then(|n| n.checked_add(HEADER_LENGTH))
@@ -44,12 +47,23 @@ impl Dataset {
         if elevations.contains(&i16::MIN) {
             return Err(DataError::InvalidTerrain);
         }
+
+        // Subsample in memory, retaining both edges and the original elevations.
+        let elevations = (0..rows)
+            .step_by(sample_step)
+            .flat_map(|row| {
+                elevations[row * columns..(row + 1) * columns]
+                    .iter()
+                    .step_by(sample_step)
+                    .copied()
+            })
+            .collect();
         Ok(Self {
-            columns,
-            rows,
+            columns: (columns - 1) / sample_step + 1,
+            rows: (rows - 1) / sample_step + 1,
             west,
             south,
-            step,
+            step: step * sample_step as f64,
             elevations,
         })
     }
@@ -226,14 +240,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn samples_global_grid() {
+        let bytes = include_bytes!("../../data/terrain.bin");
+        let original = Dataset::parse(bytes, 1).unwrap();
+        let sampled = Dataset::parse(bytes, 6).unwrap();
+        assert_eq!((sampled.columns, sampled.rows), (361, 181));
+        assert!((sampled.step - 1.0).abs() < 1e-9);
+        for row in 0..sampled.rows {
+            for column in 0..sampled.columns {
+                assert_eq!(
+                    sampled.point(column, row),
+                    original.point(column * 6, row * 6)
+                );
+            }
+        }
+        for step in [0, 7, usize::MAX] {
+            assert!(Dataset::parse(bytes, step).is_err());
+        }
+
+        // Interpolated markers, rivers, and contours must use the sampled faces too.
+        let faces = sampled.build(
+            &[
+                [[6.0, 45.0], [10.0, 45.0], [10.0, 48.0]],
+                [[6.0, 45.0], [10.0, 48.0], [6.0, 48.0]],
+            ],
+            [6.0, 45.0, 10.0, 48.0],
+        );
+        let lines = contours(&faces, 1000.0);
+        assert!(!lines.is_empty());
+        for &[x, y, height] in lines.iter().flatten() {
+            assert!((height - sampled.elevation([x, y])).abs() < 1e-6);
+        }
+    }
+
+    #[test]
     fn reads_grid_and_rejects_bad_data() {
         let original = grid_bytes(&[0, 1000, 2000, 3000]);
-        let dataset = Dataset::parse(&original).unwrap();
+        let dataset = Dataset::parse(&original, 1).unwrap();
         assert_eq!(dataset.elevation([0.0, 0.0]), 0.0);
         assert_eq!(dataset.elevation([1.0, 1.0]), 3000.0);
         assert_eq!(dataset.elevation([0.5, 0.5]), 1500.0);
         for end in [0, HEADER_LENGTH - 1, original.len() - 1] {
-            assert!(Dataset::parse(&original[..end]).is_err());
+            assert!(Dataset::parse(&original[..end], 1).is_err());
         }
         for (range, replacement) in [
             (0..8, b"INVALID!".to_vec()),
@@ -245,13 +293,13 @@ mod tests {
         ] {
             let mut bytes = original.clone();
             bytes[range].copy_from_slice(&replacement);
-            assert!(Dataset::parse(&bytes).is_err());
+            assert!(Dataset::parse(&bytes, 1).is_err());
         }
     }
 
     #[test]
     fn mesh_and_lines_share_heights() {
-        let dataset = Dataset::parse(&grid_bytes(&[-500, 1000, 2000, 0])).unwrap();
+        let dataset = Dataset::parse(&grid_bytes(&[-500, 1000, 2000, 0]), 1).unwrap();
         assert_eq!(dataset.elevation([0.75, 0.25]), 500.0);
         assert_eq!(dataset.elevation([0.25, 0.75]), 1000.0);
 
@@ -282,7 +330,7 @@ mod tests {
 
     #[test]
     fn contours_interpolate_and_connect() {
-        let dataset = Dataset::parse(&grid_bytes(&[0, 2000, 0, 2000])).unwrap();
+        let dataset = Dataset::parse(&grid_bytes(&[0, 2000, 0, 2000]), 1).unwrap();
         let faces = dataset.build(
             &[
                 [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]],
@@ -314,7 +362,7 @@ mod tests {
 
     #[test]
     fn preserves_terrain_holes() {
-        let dataset = Dataset::parse(&grid_bytes(&[0, 1000, 2000, 3000])).unwrap();
+        let dataset = Dataset::parse(&grid_bytes(&[0, 1000, 2000, 3000]), 1).unwrap();
         let holed = super::super::parse_fills(br#"{"type":"FeatureCollection","features":[{"geometry":{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,1],[0,0]],[[0.25,0.25],[0.25,0.75],[0.75,0.75],[0.75,0.25],[0.25,0.25]]]}}]}"#).unwrap();
         let faces = dataset.build(&holed, [0.0, 0.0, 1.0, 1.0]);
         let total_area: f64 = faces

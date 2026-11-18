@@ -17,6 +17,7 @@ pub(crate) struct Sources<'a> {
     pub(crate) lakes: &'a [u8],
     pub(crate) rivers: &'a [u8],
     pub(crate) terrain: &'a [u8],
+    pub(crate) sample_step: usize,
 }
 
 #[derive(Clone)]
@@ -53,7 +54,7 @@ impl Dataset {
             land: parse_fills(sources.land)?,
             lakes: parse_fills(sources.lakes)?,
             rivers: parse_lines(sources.rivers)?,
-            terrain: terrain::Dataset::parse(sources.terrain)?,
+            terrain: terrain::Dataset::parse(sources.terrain, sources.sample_step)?,
             cache: RefCell::new(None),
         })
     }
@@ -315,6 +316,7 @@ mod tests {
             lakes: include_bytes!("../data/lakes.geojson"),
             rivers: include_bytes!("../data/rivers.geojson"),
             terrain: include_bytes!("../data/terrain.bin"),
+            sample_step: 1,
         })
         .unwrap();
         let bounds = [-85.0, 35.0, 25.0, 60.0];
