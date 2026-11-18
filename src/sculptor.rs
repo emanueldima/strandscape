@@ -3,12 +3,12 @@ use {
         camera::{Camera, CameraConfig},
         config,
         scene::{
-            Dot, Item, Mesh, MeshVertex, Plane, Scene, SceneConfig, Space, Sphere, Text, Transform,
-            Tube,
+            Dot, Item, Mesh, MeshVertex, Plane, Scene, SceneConfig, Space, Sphere, Stroke, Text,
+            Transform, Tube,
         },
         text::{FontId, TextSpec},
     },
-    glam::{Mat3, Quat, Vec2, Vec3},
+    glam::{Quat, Vec2, Vec3},
     std::collections::HashMap,
     thiserror::Error,
 };
@@ -223,21 +223,13 @@ pub(crate) fn build(composition: &Composition, config: &Config<'_>) -> Result<Ou
                     projection.project(latitude, longitude)
                         + Vec3::Y * (elevation as f32 * elevation_scale + offset)
                 });
-                line(&mut items, points[0], points[1], width, color, Vec3::Y);
-
-                // Coplanar endpoint disks fill outer bends and round exposed ends.
-                for point in points {
-                    items.push(Item::Dot(Dot {
-                        transform: Transform {
-                            space: Space::World,
-                            translation: point,
-                            rotation: floor_rotation,
-                            scale: Vec3::ONE,
-                        },
-                        radius: width * 0.5,
-                        color,
-                    }));
-                }
+                // Retain surface positions; rendering supplies constant pixel thickness.
+                items.push(Item::Stroke(Stroke {
+                    start: points[0],
+                    end: points[1],
+                    width_px: width,
+                    color,
+                }));
             }
         }
         for marker in &map.markers {
@@ -594,27 +586,6 @@ fn plane(items: &mut Vec<Item>, position: Vec3, size: Vec2, rotation: Quat, colo
     }));
 }
 
-fn line(items: &mut Vec<Item>, start: Vec3, end: Vec3, width: f32, color: [f32; 4], normal: Vec3) {
-    let delta = end - start;
-    let length = delta.length();
-    if length <= f32::EPSILON {
-        return;
-    }
-    let x = delta / length;
-    let mut y = normal.cross(x).normalize_or_zero();
-    if y == Vec3::ZERO {
-        // Retain vertical segments even when they point along the viewing axis.
-        y = x.any_orthonormal_vector();
-    }
-    plane(
-        items,
-        (start + end) * 0.5,
-        Vec2::new(length, width),
-        Quat::from_mat3(&Mat3::from_cols(x, y, x.cross(y))),
-        color,
-    );
-}
-
 fn tube(items: &mut Vec<Item>, start: Vec3, end: Vec3, color: [f32; 4], settings: &config::Config) {
     if start.distance_squared(end) <= f32::EPSILON * f32::EPSILON {
         return;
@@ -792,11 +763,10 @@ mod tests {
     }
 
     #[test]
-    fn map_layers_round_and_align() {
+    fn map_layers_align() {
         let settings = config::load(config::Kind::Dark).unwrap();
         let layout = &settings.layout;
         let colors = &settings.theme.colors;
-        assert_eq!(layout.map.coastline_width, layout.line_width * 0.5);
 
         let viewport = Vec2::new(800.0, 600.0);
         let output = build(
@@ -831,30 +801,32 @@ mod tests {
             },
         )
         .unwrap();
-        let clip_from_world = output
-            .scene
-            .camera
-            .clip_from_world(viewport.x / viewport.y)
-            .unwrap();
-
-        // Cover the outer bend without extending into the corner of a square join.
+        // Strokes retain the shared projection and have no event-selection bindings.
         for (color, width) in [
             (colors.coastline.linear, layout.map.coastline_width),
             (colors.river.linear, layout.map.river_width),
         ] {
-            for (offset, covered) in [(0.3, true), (0.45, false)] {
-                let point = Vec3::new(offset * width, SURFACE_OFFSET, offset * width);
-                let hit = output.scene.pick(
-                    clip_from_world.project_point3(point).truncate(),
-                    viewport,
-                    |index| match &output.scene.items[index] {
-                        Item::Plane(plane) => plane.color == color,
-                        Item::Dot(dot) => dot.color == color,
-                        _ => false,
-                    },
-                );
-                assert_eq!(hit.is_some(), covered, "map line coverage at {point:?}");
+            let strokes: Vec<_> = output
+                .scene
+                .items
+                .iter()
+                .enumerate()
+                .filter_map(|(index, item)| {
+                    let Item::Stroke(stroke) = item else {
+                        return None;
+                    };
+                    (stroke.color == color).then_some((index, stroke))
+                })
+                .collect();
+            assert_eq!(strokes.len(), 2);
+            for (index, stroke) in &strokes {
+                assert_eq!(stroke.width_px, width);
+                assert!(!output.bindings.contains_key(index));
             }
+            assert_eq!(strokes[0].1.start, Vec3::new(-4.0, SURFACE_OFFSET, 0.0));
+            assert_eq!(strokes[0].1.end, Vec3::new(0.0, SURFACE_OFFSET, 0.0));
+            assert_eq!(strokes[1].1.start, strokes[0].1.end);
+            assert_eq!(strokes[1].1.end, Vec3::new(0.0, SURFACE_OFFSET, -4.0));
         }
 
         let fills: Vec<_> = output

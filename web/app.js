@@ -3,6 +3,7 @@ import init, { WebApp } from './pkg/strandscape.js';
 async function run() {
   const canvas = document.getElementById('scene');
   const status = document.getElementById('status');
+  const fps = document.getElementById('fps');
   const defaultFont = 'https://raw.githubusercontent.com/google/fonts/main/ofl/abeezee/ABeeZee-Regular.ttf';
   const fontUrl = new URLSearchParams(location.search).get('font') ?? defaultFont;
 
@@ -25,6 +26,18 @@ async function run() {
     app.draw();
     status.hidden = true;
 
+    // Count rendered frames without forcing redraws while the scene is idle.
+    const fpsInterval = 500;
+    let renderedFrames = 1;
+    let sampleStart = performance.now();
+    fps.hidden = false;
+    setInterval(() => {
+      const now = performance.now();
+      fps.textContent = `${Math.round(renderedFrames * 1000 / (now - sampleStart))} FPS`;
+      renderedFrames = 0;
+      sampleStart = now;
+    }, fpsInterval);
+
     let frame = null;
     function draw() {
       frame = null;
@@ -37,6 +50,7 @@ async function run() {
           viewport = next;
         }
         app.draw();
+        renderedFrames += 1;
       } catch (error) {
         report(error);
       }

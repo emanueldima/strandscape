@@ -80,7 +80,9 @@ Coastlines, lakes, rivers, place markers, and stem feet follow the same surface;
 event heights continue to encode time independently of terrain.
 Place markers are 50%-opacity discs with names close to their right. Their world-positioned
 overlay layer draws above terrain/events and below the HUD, so relief cannot hide them.
-Coastlines use half the event-line width by default.
+Coastlines and rivers keep a constant 1 CSS-pixel thickness through zoom and rotation.
+The renderer expands their projected endpoints into round strokes using the existing
+triangle pipeline and depth testing.
 Terrain is always visible, without a toggle.
 Geography caches the last bounds across scene rebuilds.
 The temporary world preview spans all longitudes and latitudes. It takes every sixth
@@ -139,7 +141,7 @@ It is temporarily 6 for the world preview; 1 restores the source resolution.
 The initial scale is 0.02 world units per kilometer; the bundled relief remains
 below the earliest events. Theme `colors.land`, `colors.foothill`, `colors.highland`, and `colors.peak`
 set the elevation palette.
-`layout.map.coastline_width` sets coastline thickness; theme `opacity.places`
+`layout.map.coastline_width` and `river_width` set stroke thickness in CSS pixels; theme `opacity.places`
 sets disc opacity, and `layout.text.label_gap` sets the gap to place names.
 Event dots use `colors.event`; selected dots and their timeline label use
 `colors.selected_event`. Text uses separate palette colors.
@@ -153,6 +155,9 @@ Edits require `make web` followed by a page reload; adding a theme also requires
 an entry in `src/config/theme.rs`. Numerical safeguards and depth offsets stay in Rust.
 
 ## Development
+
+The top-right FPS counter shows rendered frames per second, sampled every 500 ms.
+It drops to 0 while idle because rendering is requested only when the view changes.
 
 Install the browser build tools:
 

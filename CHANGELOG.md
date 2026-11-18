@@ -2,6 +2,9 @@
 
 ## 2026-11-18
 
+- Request: keep map lines constant in thickness and add a top-right FPS counter.
+- Added world-positioned strokes with CSS-pixel widths. A pure renderer module clips depth and expands projected segments and round caps through the existing triangle pipeline; coastlines and rivers default to 1 px. Added zoom, rotation, display-scale, clipping, and stroke coverage checks. Browser FPS counts rendered frames every 500 ms, preserving on-demand redraws.
+
 - Request: use a green–yellow–brown–gray-white elevation gradient.
 - Added a yellow foothill color and revised the land, highland, and peak colors in both themes. Vertex interpolation now uses four evenly spaced palette stops across 500–4,000 m; updated palette checks and documentation.
 

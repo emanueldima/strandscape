@@ -24,6 +24,7 @@ pub(crate) struct Hit {
 pub(crate) enum Item {
     Mesh(Mesh),
     Plane(Plane),
+    Stroke(Stroke),
     Dot(Dot),
     Sphere(Sphere),
     Tube(Tube),
@@ -58,6 +59,13 @@ pub(crate) struct MeshVertex {
 pub(crate) struct Plane {
     pub(crate) transform: Transform,
     pub(crate) size: Vec2,
+    pub(crate) color: [f32; 4],
+}
+
+pub(crate) struct Stroke {
+    pub(crate) start: Vec3,
+    pub(crate) end: Vec3,
+    pub(crate) width_px: f32,
     pub(crate) color: [f32; 4],
 }
 
@@ -156,7 +164,7 @@ impl Scene {
 impl Item {
     fn hit(&self, ray: &Ray, space: Space) -> Option<f32> {
         let (transform, min, max) = match self {
-            Self::Mesh(_) | Self::Tube(_) => return None,
+            Self::Mesh(_) | Self::Tube(_) | Self::Stroke(_) => return None,
             Self::Sphere(sphere) => {
                 if space != Space::World || !sphere.radius.is_finite() || sphere.radius <= 0.0 {
                     return None;

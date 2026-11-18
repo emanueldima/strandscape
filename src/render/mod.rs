@@ -1,5 +1,6 @@
 mod gpu;
 mod sphere;
+mod stroke;
 mod text;
 mod tube;
 
@@ -136,6 +137,11 @@ impl Renderer {
                     let clip_from_local = dot.transform.clip_from_local(clip_from_world, viewport);
                     list.planes[Layer::from(dot.transform.space) as usize]
                         .extend(dot_vertices(dot, clip_from_local));
+                }
+                Item::Stroke(line) => {
+                    if let Some(vertices) = stroke::build(line, clip_from_world, viewport) {
+                        list.planes[Layer::World as usize].extend(vertices);
+                    }
                 }
                 Item::Sphere(sphere) => {
                     list.spheres.extend(sphere::build(sphere, clip_from_world));
@@ -287,6 +293,79 @@ mod tests {
     };
 
     #[test]
+    fn map_width_stays_in_pixels() {
+        let settings = config::load(config::Kind::Dark).unwrap();
+        let mut output = crate::sculptor::build(
+            &crate::sculptor::Composition {
+                title: String::new(),
+                strand: Vec::new(),
+                map: Some(crate::sculptor::Map {
+                    bounds: crate::sculptor::Bounds {
+                        west: -1.0,
+                        east: 1.0,
+                        south: -1.0,
+                        north: 1.0,
+                    },
+                    markers: Vec::new(),
+                    coastlines: vec![[[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]],
+                    rivers: vec![[[-1.0, 0.5, 0.0], [1.0, 0.5, 0.0]]],
+                    land: Vec::new(),
+                    lakes: Vec::new(),
+                }),
+            },
+            &crate::sculptor::Config {
+                settings: &settings,
+                font: FontId(0),
+                viewport: Vec2::new(800.0, 600.0),
+                timeline_offset: 0.0,
+            },
+        )
+        .unwrap();
+
+        for (physical, scale_factor) in [
+            (Vec2::new(800.0, 600.0), 1.0),
+            (Vec2::new(1600.0, 1200.0), 2.0),
+            (Vec2::new(1600.0, 900.0), 1.0),
+        ] {
+            let viewport = physical / scale_factor;
+            for _ in 0..3 {
+                let clip = output
+                    .scene
+                    .camera
+                    .clip_from_world(viewport.x / viewport.y)
+                    .unwrap();
+                for color in [
+                    settings.theme.colors.coastline.linear,
+                    settings.theme.colors.river.linear,
+                ] {
+                    let vertices = output
+                        .scene
+                        .items
+                        .iter()
+                        .find_map(|item| match item {
+                            Item::Stroke(line) if line.color == color => {
+                                stroke::build(line, clip, viewport)
+                            }
+                            _ => None,
+                        })
+                        .unwrap();
+                    let [a, b] = [0, 5].map(|index| {
+                        let point = glam::Vec4::from_array(vertices[index].position);
+                        point.truncate().truncate() / point.w * physical * 0.5
+                    });
+                    assert!(
+                        (a.distance(b) / scale_factor - 1.0).abs() < 0.001,
+                        "map width: {} CSS px",
+                        a.distance(b) / scale_factor
+                    );
+                }
+                output.scene.camera.zoom(-100.0);
+                output.scene.camera.orbit(Vec2::new(0.1, 0.1));
+            }
+        }
+    }
+
+    #[test]
     fn world_fits_vertex_buffer() {
         let settings = config::load(config::Kind::Light).unwrap();
         let geography = geography::Dataset::parse(geography::Sources {
@@ -321,6 +400,7 @@ mod tests {
                 Item::Mesh(mesh) => mesh.triangles.len() * 3,
                 Item::Plane(plane) if plane.color[3] > 0.0 => QUAD.len(),
                 Item::Dot(dot) => dot_vertices(dot, Mat4::IDENTITY).len(),
+                Item::Stroke(_) => QUAD.len() * 3,
                 _ => 0,
             })
             .sum();
