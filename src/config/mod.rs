@@ -40,8 +40,6 @@ pub(crate) struct Terrain {
     pub(crate) sample_step: usize,
     pub(crate) elevation_scale: f32,
     pub(crate) shading: f32,
-    pub(crate) contour_interval: f64,
-    pub(crate) contour_width: f32,
 }
 
 #[derive(Deserialize)]
@@ -118,14 +116,6 @@ fn parse(json: &str, kind: Kind) -> Result<Config, ConfigError> {
         (
             "map.terrain.elevation_scale",
             f64::from(layout.map.terrain.elevation_scale),
-        ),
-        (
-            "map.terrain.contour_interval",
-            layout.map.terrain.contour_interval,
-        ),
-        (
-            "map.terrain.contour_width",
-            f64::from(layout.map.terrain.contour_width),
         ),
         ("events.radius", f64::from(layout.events.radius)),
         ("text.size", f64::from(layout.text.size)),
@@ -233,8 +223,6 @@ mod tests {
         for (field, value) in [
             ("sample_step", serde_json::json!(0)),
             ("elevation_scale", serde_json::json!(0)),
-            ("contour_interval", serde_json::json!(0)),
-            ("contour_width", serde_json::json!(-1)),
             ("shading", serde_json::json!(1.1)),
         ] {
             let mut file = original.clone();

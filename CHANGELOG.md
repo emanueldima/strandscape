@@ -2,6 +2,18 @@
 
 ## 2026-11-18
 
+- Request: use a green–yellow–brown–gray-white elevation gradient.
+- Added a yellow foothill color and revised the land, highland, and peak colors in both themes. Vertex interpolation now uses four evenly spaced palette stops across 500–4,000 m; updated palette checks and documentation.
+
+- Request: remove terrain isolines.
+- Removed contour extraction, cached contour geometry, scene lines, and contour settings/colors. Geography now caches layers by bounds alone; updated terrain checks and documentation.
+
+- Request: soften terrain colors before considering ice coverage.
+- Replaced saturated brown with muted tan and added a stone-gray peak color in both themes. Vertex colors blend through three stops at 500, 2,250, and 4,000 m; extended the elevation palette checks. Geometry and lighting are unchanged.
+
+- Request: use brown shades for elevated terrain with per-vertex colors instead of triangle color batches.
+- Scene meshes now carry position and color per vertex. Sculptor blends theme land/highland colors from 500–4,000 m and applies face lighting without shade buckets; renderer forwards colors through its existing vertex format and shader. Lake colors and geometry are preserved.
+
 - Request: speed up disc rendering by replacing 24-triangle fans with shader-clipped quads.
 - Renderer emits two triangles per disc through the existing plane pipeline, preserving depth, transparency, and layer ordering. Added transformed disc coverage checks; updated the world buffer budget calculation.
 

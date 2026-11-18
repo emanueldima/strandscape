@@ -28,7 +28,7 @@ Information from multiple sources can be explored together, with its origins pre
 | `config::theme` | Validate theme types, colors, and opacity; convert sRGB hex to linear RGB. |
 | `events` | Parse and validate event data. |
 | `geography` | Parse geographic layers, triangulate polygons, and clip fills and lines to bounds. |
-| `geography::terrain` | Read elevation grids, build relief, drape geographic layers, and extract contours. |
+| `geography::terrain` | Read elevation grids, build relief, and drape geographic layers. |
 | `composer` | Infer map context and compose event strands. |
 | `sculptor` | Translate compositions into scene primitives. |
 | `scene` | World/HUD primitives and hit testing. |
@@ -71,19 +71,18 @@ The data is [public domain](https://www.naturalearthdata.com/about/terms-of-use/
 and stored unchanged in `data/coastlines.geojson`, `data/land.geojson`,
 `data/lakes.geojson`, and `data/rivers.geojson` (upstream `ne_110m_coastline`,
 `ne_110m_land`, `ne_110m_lakes`, and `ne_110m_rivers_lake_centerlines`).
-Muted green land and ocean-colored lakes use triangle meshes; coastlines and thin
+Green lowlands, yellow foothills, brown highlands, gray-white peaks, and ocean-colored lakes use triangle meshes; coastlines and thin
 blue rivers have round joins. `earcutr` triangulates polygon interiors and holes
 once at load time; geography intersects these with an elevation grid before sculptor
 projects them. Land has real, compressed 3D relief with subtle northwest lighting.
+Per-vertex colors blend through green, muted yellow, brown, and gray-white, with evenly spaced stops from 500–4,000 m, interpolated by the shader.
 Coastlines, lakes, rivers, place markers, and stem feet follow the same surface;
 event heights continue to encode time independently of terrain.
 Place markers are 50%-opacity discs with names close to their right. Their world-positioned
 overlay layer draws above terrain/events and below the HUD, so relief cannot hide them.
 Coastlines use half the event-line width by default.
-Thin, unlabeled contours mark every 1,000 meters above sea level. Marching triangles
-interpolates crossings on the rendered faces; a small offset avoids depth flicker.
-Contours sit below lake fills. Terrain is always visible, without a toggle.
-Geography caches the last bounds and contour interval across scene rebuilds.
+Terrain is always visible, without a toggle.
+Geography caches the last bounds across scene rebuilds.
 The temporary world preview spans all longitudes and latitudes. It takes every sixth
 elevation row and column at load time, producing a 361 × 181 grid at 1° spacing.
 All terrain and draped layers use this grid; the source file is unchanged.
@@ -134,12 +133,12 @@ Its `default_themes.dark` and `default_themes.light` values name theme files in
 the same directory, without `.json`. The supplied themes are `config/dark.json`
 and `config/light.json`; each declares its `kind`, palette, and opacity.
 Colors use sRGB `#RRGGBB` or `#RRGGBBAA` notation.
-`layout.map.terrain` sets `elevation_scale` (world units per meter), `shading`
-(0–1), `contour_interval` (meters), and `contour_width` (world units).
+`layout.map.terrain` sets `elevation_scale` (world units per meter) and `shading` (0–1).
 `sample_step` selects every Nth row and column; it must divide both grid spans.
 It is temporarily 6 for the world preview; 1 restores the source resolution.
 The initial scale is 0.02 world units per kilometer; the bundled relief remains
-below the earliest events. Theme `colors.contour` controls contour color.
+below the earliest events. Theme `colors.land`, `colors.foothill`, `colors.highland`, and `colors.peak`
+set the elevation palette.
 `layout.map.coastline_width` sets coastline thickness; theme `opacity.places`
 sets disc opacity, and `layout.text.label_gap` sets the gap to place names.
 Event dots use `colors.event`; selected dots and their timeline label use

@@ -104,10 +104,10 @@ impl Renderer {
         for item in &mut scene.items {
             match item {
                 Item::Mesh(mesh) => {
-                    for point in mesh.triangles.iter().flatten() {
+                    for vertex in mesh.triangles.iter().flatten() {
                         list.planes[Layer::World as usize].push(PlaneVertex {
-                            position: (clip_from_world * point.extend(1.0)).to_array(),
-                            color: mesh.color,
+                            position: (clip_from_world * vertex.position.extend(1.0)).to_array(),
+                            color: vertex.color,
                             circle: [0.0; 2],
                         });
                     }

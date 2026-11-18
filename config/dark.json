@@ -13,9 +13,11 @@
     "selected_event": "#ff6c6c",
     "stem": "#426f79",
     "coastline": "#89afa8",
-    "land": "#456961",
-    "river": "#50899e",
-    "contour": "#5f8174"
+    "land": "#45674b",
+    "foothill": "#9b905b",
+    "highland": "#876a50",
+    "peak": "#c7cecd",
+    "river": "#50899e"
   },
   "opacity": {
     "tubes": 0.5,

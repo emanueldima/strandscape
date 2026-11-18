@@ -46,7 +46,12 @@ pub(crate) enum Space {
 }
 
 pub(crate) struct Mesh {
-    pub(crate) triangles: Vec<[Vec3; 3]>,
+    pub(crate) triangles: Vec<[MeshVertex; 3]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MeshVertex {
+    pub(crate) position: Vec3,
     pub(crate) color: [f32; 4],
 }
 
@@ -347,12 +352,17 @@ mod tests {
                 color: [1.0; 4],
             }),
             Item::Mesh(Mesh {
-                triangles: vec![[
-                    Vec3::new(-1.0, -1.0, 3.0),
-                    Vec3::new(1.0, -1.0, 3.0),
-                    Vec3::new(0.0, 1.0, 3.0),
-                ]],
-                color: [1.0; 4],
+                triangles: vec![
+                    [
+                        Vec3::new(-1.0, -1.0, 3.0),
+                        Vec3::new(1.0, -1.0, 3.0),
+                        Vec3::new(0.0, 1.0, 3.0),
+                    ]
+                    .map(|position| MeshVertex {
+                        position,
+                        color: [1.0; 4],
+                    }),
+                ],
             }),
         ]);
         let viewport = Vec2::new(800.0, 600.0);

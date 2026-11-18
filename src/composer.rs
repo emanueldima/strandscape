@@ -122,14 +122,12 @@ fn compose(dataset: &Dataset, config: &Config<'_>) -> Result<Composition, Compos
         let layers = geography::build(
             config.geography,
             [bounds.west, bounds.south, bounds.east, bounds.north],
-            style.terrain.contour_interval,
         );
         Some(Map {
             coastlines: layers.coastlines,
             land: layers.land,
             lakes: layers.lakes,
             rivers: layers.rivers,
-            contours: layers.contours,
             bounds,
             markers: places.into_values().collect(),
         })
@@ -225,8 +223,6 @@ mod tests {
             .map(|event| event.date.value)
             .fold(f64::NEG_INFINITY, f64::max);
         let style = &settings.layout;
-        let mut contours = 0;
-        let mut first_contour = None;
         let mut highest = 0.0_f32;
         for (index, item) in output.scene.items.iter().enumerate() {
             match item {
@@ -242,27 +238,15 @@ mod tests {
                 }
                 Item::Mesh(mesh) => {
                     assert!(!output.bindings.contains_key(&index));
-                    for point in mesh.triangles.iter().flatten() {
-                        highest = highest.max(point.y);
+                    for vertex in mesh.triangles.iter().flatten() {
+                        highest = highest.max(vertex.position.y);
                     }
-                }
-                Item::Plane(plane) if plane.color == settings.theme.colors.contour.linear => {
-                    assert!(!output.bindings.contains_key(&index));
-                    let first = *first_contour.get_or_insert(plane.transform.translation.y);
-                    let intervals = (plane.transform.translation.y - first)
-                        / (style.map.terrain.elevation_scale
-                            * style.map.terrain.contour_interval as f32);
-                    assert!((intervals - intervals.round()).abs() < 0.001);
-                    contours += 1;
                 }
                 _ => {}
             }
         }
-        assert!(
-            highest > style.map.terrain.contour_interval as f32 * style.map.terrain.elevation_scale
-        );
+        assert!(highest > 1_000.0 * style.map.terrain.elevation_scale);
         assert!(highest < style.events.height_base - style.events.radius);
-        assert!(contours > 0);
     }
 
     #[test]
@@ -353,8 +337,16 @@ mod tests {
         for (dark, light) in dark.scene.items.iter().zip(&light.scene.items) {
             match (dark, light) {
                 (Item::Mesh(a), Item::Mesh(b)) => {
-                    assert_eq!(a.triangles, b.triangles);
-                    assert_ne!(a.color, b.color);
+                    assert_eq!(a.triangles.len(), b.triangles.len());
+                    for (a, b) in a
+                        .triangles
+                        .iter()
+                        .flatten()
+                        .zip(b.triangles.iter().flatten())
+                    {
+                        assert_eq!(a.position, b.position);
+                        assert_ne!(a.color, b.color);
+                    }
                 }
                 (Item::Sphere(a), Item::Sphere(b)) => {
                     assert_eq!(a.center, b.center);

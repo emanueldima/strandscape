@@ -15,9 +15,7 @@
       "terrain": {
         "sample_step": 3,
         "elevation_scale": 0.00002,
-        "shading": 0.35,
-        "contour_interval": 1000.0,
-        "contour_width": 0.006
+        "shading": 0.35
       }
     },
     "events": {

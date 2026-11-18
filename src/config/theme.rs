@@ -31,8 +31,10 @@ pub(crate) struct Colors {
     pub(crate) stem: Color,
     pub(crate) coastline: Color,
     pub(crate) land: Color,
+    pub(crate) foothill: Color,
+    pub(crate) highland: Color,
+    pub(crate) peak: Color,
     pub(crate) river: Color,
-    pub(crate) contour: Color,
 }
 
 #[derive(Deserialize)]

@@ -26,12 +26,10 @@ pub(crate) struct Layers {
     pub(crate) land: Vec<[[f64; 3]; 3]>,
     pub(crate) lakes: Vec<[[f64; 3]; 3]>,
     pub(crate) rivers: Vec<[[f64; 3]; 2]>,
-    pub(crate) contours: Vec<[[f64; 3]; 2]>,
 }
 
 struct CachedLayers {
     bounds: [f64; 4],
-    contour_interval: f64,
     layers: Layers,
 }
 
@@ -64,17 +62,15 @@ impl Dataset {
     }
 }
 
-pub(crate) fn build(dataset: &Dataset, bounds: [f64; 4], contour_interval: f64) -> Layers {
+pub(crate) fn build(dataset: &Dataset, bounds: [f64; 4]) -> Layers {
     // Theme, selection, and timeline changes reuse the same clipped geography.
     if let Some(cache) = dataset.cache.borrow().as_ref()
         && cache.bounds == bounds
-        && cache.contour_interval == contour_interval
     {
         return cache.layers.clone();
     }
     let land = dataset.terrain.build(&dataset.land, bounds);
     let layers = Layers {
-        contours: terrain::contours(&land, contour_interval),
         land,
         lakes: dataset.terrain.build(&dataset.lakes, bounds),
         coastlines: dataset
@@ -84,7 +80,6 @@ pub(crate) fn build(dataset: &Dataset, bounds: [f64; 4], contour_interval: f64) 
     };
     *dataset.cache.borrow_mut() = Some(CachedLayers {
         bounds,
-        contour_interval,
         layers: layers.clone(),
     });
     layers
@@ -320,8 +315,8 @@ mod tests {
         })
         .unwrap();
         let bounds = [-85.0, 35.0, 25.0, 60.0];
-        let layers = build(&dataset, bounds, 1000.0);
-        for segments in [&layers.coastlines, &layers.rivers, &layers.contours] {
+        let layers = build(&dataset, bounds);
+        for segments in [&layers.coastlines, &layers.rivers] {
             assert!(!segments.is_empty());
             for &[longitude, latitude, elevation] in segments.iter().flatten() {
                 assert!(longitude >= bounds[0] - 1e-9 && longitude <= bounds[2] + 1e-9);
@@ -338,10 +333,8 @@ mod tests {
             }
         }
 
-        // Changing either cache key must refresh geometry and contour spacing.
-        assert!(build(&dataset, bounds, 10_000.0).contours.is_empty());
-        assert!(!build(&dataset, bounds, 1000.0).contours.is_empty());
-        let cropped = build(&dataset, [6.0, 45.0, 10.0, 48.0], 1000.0);
+        // Changing bounds must refresh the cached geometry.
+        let cropped = build(&dataset, [6.0, 45.0, 10.0, 48.0]);
         assert!(!cropped.land.is_empty());
         for &[longitude, latitude, _] in cropped.land.iter().flatten() {
             assert!((6.0 - 1e-9..=10.0 + 1e-9).contains(&longitude));

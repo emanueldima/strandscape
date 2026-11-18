@@ -179,32 +179,6 @@ impl Dataset {
     }
 }
 
-pub(super) fn contours(triangles: &[[[f64; 3]; 3]], interval: f64) -> Vec<[[f64; 3]; 2]> {
-    let mut segments = Vec::new();
-    for &triangle in triangles {
-        let minimum = triangle.iter().map(|p| p[2]).fold(f64::INFINITY, f64::min);
-        let maximum = triangle.iter().map(|p| p[2]).fold(0.0, f64::max);
-        let mut level = ((minimum / interval).floor() + 1.0) * interval;
-        while level <= maximum {
-            let mut points = Vec::new();
-            for edge in 0..3 {
-                let a = triangle[edge];
-                let b = triangle[(edge + 1) % 3];
-                if (a[2] < level) == (b[2] < level) {
-                    continue;
-                }
-                let t = (level - a[2]) / (b[2] - a[2]);
-                points.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, level]);
-            }
-            if points.len() == 2 && points[0] != points[1] {
-                segments.push([points[0], points[1]]);
-            }
-            level += interval;
-        }
-    }
-    segments
-}
-
 const HEADER_LENGTH: usize = 40;
 const COORDINATE_EPSILON: f64 = 1e-12;
 
@@ -258,7 +232,7 @@ mod tests {
             assert!(Dataset::parse(bytes, step).is_err());
         }
 
-        // Interpolated markers, rivers, and contours must use the sampled faces too.
+        // Sampled faces must match interpolated marker and river elevations.
         let faces = sampled.build(
             &[
                 [[6.0, 45.0], [10.0, 45.0], [10.0, 48.0]],
@@ -266,9 +240,8 @@ mod tests {
             ],
             [6.0, 45.0, 10.0, 48.0],
         );
-        let lines = contours(&faces, 1000.0);
-        assert!(!lines.is_empty());
-        for &[x, y, height] in lines.iter().flatten() {
+        assert!(!faces.is_empty());
+        for &[x, y, height] in faces.iter().flatten() {
             assert!((height - sampled.elevation([x, y])).abs() < 1e-6);
         }
     }
@@ -326,38 +299,6 @@ mod tests {
             let midpoint = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
             assert!(((a[2] + b[2]) * 0.5 - dataset.elevation(midpoint)).abs() < 1e-9);
         }
-    }
-
-    #[test]
-    fn contours_interpolate_and_connect() {
-        let dataset = Dataset::parse(&grid_bytes(&[0, 2000, 0, 2000]), 1).unwrap();
-        let faces = dataset.build(
-            &[
-                [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]],
-                [[0.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
-            ],
-            [0.0, 0.0, 1.0, 1.0],
-        );
-        let lines = contours(&faces, 1000.0);
-        let middle: Vec<_> = lines.iter().filter(|line| line[0][2] == 1000.0).collect();
-        assert_eq!(middle.len(), 2);
-        let shared = [0.5, 0.5, 1000.0];
-        assert!(middle.iter().all(|line| line.contains(&shared)));
-        for &[a, b] in &lines {
-            assert_ne!(a, b);
-            assert_eq!(a[2], b[2]);
-            assert_eq!(a[2] % 1000.0, 0.0);
-            for [x, y, height] in [a, b] {
-                assert!((height - dataset.elevation([x, y])).abs() < 1e-9);
-            }
-        }
-        assert!(
-            contours(
-                &[[[0.0, 0.0, 1000.0], [1.0, 0.0, 1000.0], [0.0, 1.0, 1000.0]]],
-                1000.0
-            )
-            .is_empty()
-        );
     }
 
     #[test]

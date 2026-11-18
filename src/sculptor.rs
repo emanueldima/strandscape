@@ -2,7 +2,10 @@ use {
     crate::{
         camera::{Camera, CameraConfig},
         config,
-        scene::{Dot, Item, Mesh, Plane, Scene, SceneConfig, Space, Sphere, Text, Transform, Tube},
+        scene::{
+            Dot, Item, Mesh, MeshVertex, Plane, Scene, SceneConfig, Space, Sphere, Text, Transform,
+            Tube,
+        },
         text::{FontId, TextSpec},
     },
     glam::{Mat3, Quat, Vec2, Vec3},
@@ -49,7 +52,6 @@ pub(crate) struct Map {
     pub(crate) land: Vec<[[f64; 3]; 3]>,
     pub(crate) lakes: Vec<[[f64; 3]; 3]>,
     pub(crate) rivers: Vec<[[f64; 3]; 2]>,
-    pub(crate) contours: Vec<[[f64; 3]; 2]>,
 }
 
 pub(crate) struct Bounds {
@@ -141,14 +143,17 @@ pub(crate) fn build(composition: &Composition, config: &Config<'_>) -> Result<Ou
             colors.water.linear,
         );
 
-        // Keep a compressed real surface; quantized face lighting batches existing meshes.
+        // Color vertices by elevation; face lighting retains the compressed relief.
         let elevation_scale = layout.map.terrain.elevation_scale;
         let light = Vec3::new(-1.0, 2.0, -1.0).normalize();
         for (triangles, color, height) in [
             (&map.land, colors.land.linear, LAND_OFFSET),
             (&map.lakes, colors.water.linear, LAKE_OFFSET),
         ] {
-            let mut shades = vec![Vec::new(); SHADE_STEPS * 2 + 1];
+            if triangles.is_empty() {
+                continue;
+            }
+            let mut faces = Vec::with_capacity(triangles.len());
             for triangle in triangles {
                 let points = triangle.map(|[longitude, latitude, elevation]| {
                     projection.project(latitude, longitude)
@@ -159,30 +164,43 @@ pub(crate) fn build(composition: &Composition, config: &Config<'_>) -> Result<Ou
                 if normal.y < 0.0 {
                     normal = -normal;
                 }
-                let shade = if height == LAND_OFFSET {
-                    ((normal.dot(light) / light.y - 1.0).clamp(-1.0, 1.0) * SHADE_STEPS as f32)
-                        .round() as isize
+                let factor = if height == LAND_OFFSET {
+                    1.0 + layout.map.terrain.shading
+                        * (normal.dot(light) / light.y - 1.0).clamp(-1.0, 1.0)
                 } else {
-                    0
+                    1.0
                 };
-                shades[(shade + SHADE_STEPS as isize) as usize].push(points);
-            }
-            for (shade, triangles) in shades.into_iter().enumerate() {
-                if triangles.is_empty() {
-                    continue;
-                }
-                let factor =
-                    1.0 + layout.map.terrain.shading * (shade as f32 / SHADE_STEPS as f32 - 1.0);
-                items.push(Item::Mesh(Mesh {
-                    triangles,
-                    color: [
-                        (color[0] * factor).clamp(0.0, 1.0),
-                        (color[1] * factor).clamp(0.0, 1.0),
-                        (color[2] * factor).clamp(0.0, 1.0),
-                        color[3],
-                    ],
+                faces.push(std::array::from_fn(|index| {
+                    let tint = if height == LAND_OFFSET {
+                        ((triangle[index][2] as f32 - LAND_TINT_START_M)
+                            / (LAND_TINT_END_M - LAND_TINT_START_M))
+                            .clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    // Interpolate adjacent palette stops without changing the terrain mesh.
+                    let palette = [
+                        color,
+                        colors.foothill.linear,
+                        colors.highland.linear,
+                        colors.peak.linear,
+                    ];
+                    let tint = tint * (palette.len() - 1) as f32;
+                    let stop = (tint as usize).min(palette.len() - 2);
+                    let (low, high, tint) = (palette[stop], palette[stop + 1], tint - stop as f32);
+                    let mut color = std::array::from_fn(|channel| {
+                        low[channel] + (high[channel] - low[channel]) * tint
+                    });
+                    for channel in &mut color[..3] {
+                        *channel = (*channel * factor).clamp(0.0, 1.0);
+                    }
+                    MeshVertex {
+                        position: points[index],
+                        color,
+                    }
                 }));
             }
+            items.push(Item::Mesh(Mesh { triangles: faces }));
         }
 
         // All map layers share the event projection so locations stay aligned.
@@ -198,12 +216,6 @@ pub(crate) fn build(composition: &Composition, config: &Config<'_>) -> Result<Ou
                 colors.river.linear,
                 layout.map.river_width,
                 SURFACE_OFFSET,
-            ),
-            (
-                &map.contours,
-                colors.contour.linear,
-                layout.map.terrain.contour_width,
-                LAND_OFFSET + CONTOUR_OFFSET,
             ),
         ] {
             for segment in segments {
@@ -530,8 +542,8 @@ const MIN_TIME_SPAN: f64 = 1.0;
 const LAND_OFFSET: f32 = 0.005;
 const LAKE_OFFSET: f32 = 0.01;
 const SURFACE_OFFSET: f32 = 0.015;
-const CONTOUR_OFFSET: f32 = 0.001;
-const SHADE_STEPS: usize = 32;
+const LAND_TINT_START_M: f32 = 500.0;
+const LAND_TINT_END_M: f32 = 4000.0;
 const LAYOUT_STEPS: usize = 32;
 
 fn timeline_positions(entries: &[Entry], width: f32, style: &config::Timeline) -> Vec<f32> {
@@ -650,6 +662,136 @@ mod tests {
     use super::*;
 
     #[test]
+    fn terrain_uses_vertex_colors() {
+        for kind in [config::Kind::Light, config::Kind::Dark] {
+            let mut settings = config::load(kind).unwrap();
+            let shading = settings.layout.map.terrain.shading;
+            settings.layout.map.terrain.shading = 0.0;
+            let land = settings.theme.colors.land.linear;
+            let foothill = settings.theme.colors.foothill.linear;
+            let highland = settings.theme.colors.highland.linear;
+            let peak = settings.theme.colors.peak.linear;
+            let lower_midpoint =
+                (glam::Vec4::from_array(land) + glam::Vec4::from_array(foothill)) * 0.5;
+            let midpoint =
+                (glam::Vec4::from_array(foothill) + glam::Vec4::from_array(highland)) * 0.5;
+            let upper_midpoint =
+                (glam::Vec4::from_array(highland) + glam::Vec4::from_array(peak)) * 0.5;
+            let composition = Composition {
+                title: String::new(),
+                strand: Vec::new(),
+                map: Some(Map {
+                    bounds: Bounds {
+                        west: -1.0,
+                        east: 1.0,
+                        south: -1.0,
+                        north: 1.0,
+                    },
+                    markers: Vec::new(),
+                    coastlines: Vec::new(),
+                    land: vec![
+                        [
+                            [-1.0, 0.0, -100.0],
+                            [0.0, 0.0, 500.0],
+                            [0.0, 1.0, 500.0 + 3500.0 / 6.0],
+                        ],
+                        [
+                            [-1.0, 0.0, 500.0 + 3500.0 / 3.0],
+                            [0.0, 0.0, 2250.0],
+                            [0.0, 1.0, 500.0 + 7000.0 / 3.0],
+                        ],
+                        [
+                            [-1.0, 0.0, 4000.0 - 3500.0 / 6.0],
+                            [0.0, 0.0, 4000.0],
+                            [0.0, 1.0, 6000.0],
+                        ],
+                    ],
+                    lakes: vec![[[-1.0, 0.0, 4000.0], [0.0, 0.0, 4000.0], [0.0, 1.0, 4000.0]]],
+                    rivers: Vec::new(),
+                }),
+            };
+            let build_scene = |settings: &config::Config| {
+                build(
+                    &composition,
+                    &Config {
+                        settings,
+                        font: FontId(0),
+                        viewport: Vec2::new(800.0, 600.0),
+                        timeline_offset: 0.0,
+                    },
+                )
+                .unwrap()
+            };
+            let unlit = build_scene(&settings);
+            let fills: Vec<_> = unlit
+                .scene
+                .items
+                .iter()
+                .filter_map(|item| {
+                    if let Item::Mesh(mesh) = item {
+                        Some(mesh)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            assert_eq!(fills.len(), 2);
+            assert_eq!(fills[0].triangles.len(), 3);
+            for (vertex, expected) in fills[0].triangles.iter().flatten().zip([
+                land,
+                land,
+                lower_midpoint.to_array(),
+                foothill,
+                midpoint.to_array(),
+                highland,
+                upper_midpoint.to_array(),
+                peak,
+                peak,
+            ]) {
+                assert!(
+                    glam::Vec4::from_array(vertex.color)
+                        .abs_diff_eq(glam::Vec4::from_array(expected), 0.000001)
+                );
+            }
+            assert!(
+                fills[1]
+                    .triangles
+                    .iter()
+                    .flatten()
+                    .all(|vertex| vertex.color == settings.theme.colors.water.linear)
+            );
+
+            settings.layout.map.terrain.shading = shading;
+            let lit = build_scene(&settings);
+            let lit_fills: Vec<_> = lit
+                .scene
+                .items
+                .iter()
+                .filter_map(|item| {
+                    if let Item::Mesh(mesh) = item {
+                        Some(mesh)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            assert_eq!(lit_fills.len(), 2);
+            assert_eq!(lit_fills[0].triangles.len(), 3);
+            assert_eq!(lit_fills[1].triangles, fills[1].triangles);
+            for (lit, unlit) in lit_fills[0]
+                .triangles
+                .iter()
+                .flatten()
+                .zip(fills[0].triangles.iter().flatten())
+            {
+                assert_eq!(lit.position, unlit.position);
+                assert_eq!(lit.color[3], unlit.color[3]);
+            }
+            assert_ne!(lit_fills[0].triangles[0][0].color, land);
+        }
+    }
+
+    #[test]
     fn map_layers_round_and_align() {
         let settings = config::load(config::Kind::Dark).unwrap();
         let layout = &settings.layout;
@@ -679,7 +821,6 @@ mod tests {
                         [[-1.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
                         [[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
                     ],
-                    contours: Vec::new(),
                 }),
             },
             &Config {
@@ -732,9 +873,17 @@ mod tests {
             (LAND_OFFSET, colors.land.linear),
             (LAKE_OFFSET, colors.water.linear),
         ]) {
-            assert_eq!(fill.color, color);
+            assert!(
+                fill.triangles
+                    .iter()
+                    .flatten()
+                    .all(|vertex| vertex.color == color)
+            );
             assert_eq!(
-                fill.triangles,
+                fill.triangles
+                    .iter()
+                    .map(|triangle| triangle.map(|vertex| vertex.position))
+                    .collect::<Vec<_>>(),
                 [[
                     Vec3::new(-4.0, height, 0.0),
                     Vec3::new(0.0, height, 0.0),
@@ -828,7 +977,6 @@ mod tests {
                 land: Vec::new(),
                 lakes: Vec::new(),
                 rivers: Vec::new(),
-                contours: Vec::new(),
             }),
         };
         let output = build(
