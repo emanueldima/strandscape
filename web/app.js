@@ -135,7 +135,9 @@ async function run() {
           1 - (event.clientY - rect.top) / rect.height * 2,
           (Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY) * unit,
         )) {
-          app.zoom(event.deltaY * unit);
+          app.zoom(event.deltaY * unit,
+            (event.clientX - rect.left) / rect.width * 2 - 1,
+            1 - (event.clientY - rect.top) / rect.height * 2);
         }
         requestDraw();
       } catch (error) {

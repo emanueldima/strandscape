@@ -100,6 +100,20 @@ impl Camera {
         self.position = self.focus + direction * distance;
     }
 
+    pub(crate) fn zoom_at(&mut self, scroll: f32, anchor: Vec3) {
+        let distance = self.position.distance(self.focus);
+        self.zoom(scroll);
+        if !anchor.is_finite() || distance <= f32::EPSILON {
+            return;
+        }
+
+        // Scale about the surface anchor so its projected position stays fixed.
+        let scale = self.position.distance(self.focus) / distance;
+        let movement = (anchor - self.focus) * (1.0 - scale);
+        self.position += movement;
+        self.focus += movement;
+    }
+
     pub(crate) fn ray(&self, point: Vec2, aspect: f32) -> Option<Ray> {
         if !point.is_finite() {
             return None;
@@ -319,6 +333,26 @@ mod tests {
         camera.zoom(100_000.0);
         assert!((camera.position.distance(camera.focus) - MAX_DISTANCE).abs() < TOLERANCE);
         assert!(camera.ray(Vec2::ZERO, 1.0).unwrap().direction.is_finite());
+    }
+
+    #[test]
+    fn anchored_zoom_keeps_limits() {
+        let mut camera = camera();
+        camera.orbit(Vec2::new(0.12, 0.1));
+        let rotation = camera.rotation;
+        let anchor = Vec3::new(0.7, 0.3, 0.4);
+        let point = camera.clip_from_world(1.0).unwrap().project_point3(anchor);
+        for (scroll, expected) in [(-100_000.0, MIN_DISTANCE), (100_000.0, MAX_DISTANCE)] {
+            camera.zoom_at(scroll, anchor);
+            assert!((camera.position.distance(camera.focus) - expected).abs() < TOLERANCE);
+            assert_eq!(camera.rotation, rotation);
+            let projected = camera.clip_from_world(1.0).unwrap().project_point3(anchor);
+            assert!(
+                projected
+                    .truncate()
+                    .abs_diff_eq(point.truncate(), TOLERANCE)
+            );
+        }
     }
 
     #[test]

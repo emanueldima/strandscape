@@ -1,13 +1,13 @@
 struct View {
     clip_from_world: mat4x4<f32>,
-    eye: vec4<f32>,
+    viewport: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> view: View;
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
-    @location(0) ray_point: vec3<f32>,
+    @location(0) pixel: vec2<f32>,
     @location(1) @interpolate(flat) start_radius: vec4<f32>,
     @location(2) @interpolate(flat) end: vec3<f32>,
     @location(3) @interpolate(flat) color: vec4<f32>,
@@ -18,64 +18,54 @@ struct FragmentOutput {
     @builtin(frag_depth) depth: f32,
 }
 
-const NO_HIT: f32 = 1e30;
-const PARALLEL_EPSILON: f32 = 1e-8;
+const AXIAL_EPSILON: f32 = 1e-8;
 
 @vertex
-fn vs_main(@location(0) position: vec2<f32>, @location(1) ray_point: vec3<f32>,
-    @location(2) start_radius: vec4<f32>, @location(3) end: vec3<f32>,
-    @location(4) color: vec4<f32>) -> VertexOutput {
-    return VertexOutput(vec4<f32>(position, 0.0, 1.0), ray_point, start_radius, end, color);
+fn vs_main(@location(0) position: vec2<f32>, @location(1) start_radius: vec4<f32>,
+    @location(2) end: vec3<f32>, @location(3) color: vec4<f32>) -> VertexOutput {
+    return VertexOutput(vec4<f32>(position, 0.0, 1.0), position * view.viewport.xy * 0.5,
+        start_radius, end, color);
 }
 
 @fragment
 fn fs_main(input: VertexOutput) -> FragmentOutput {
-    let direction = normalize(input.ray_point - view.eye.xyz);
-    let segment = input.end - input.start_radius.xyz;
-    let length = length(segment);
-    let axis = segment / length;
-    let offset = view.eye.xyz - input.start_radius.xyz;
-    let axial_origin = dot(offset, axis);
-    let axial_direction = dot(direction, axis);
-    let radial_origin = offset - axis * axial_origin;
-    let radial_direction = direction - axis * axial_direction;
-    let speed = dot(radial_direction, radial_direction);
-    let radius = input.start_radius.w;
-    var distance = NO_HIT;
-    var normal = vec3<f32>(0.0);
+    let start = view.clip_from_world * vec4<f32>(input.start_radius.xyz, 1.0);
+    let end = view.clip_from_world * vec4<f32>(input.end, 1.0);
+    let a = start.xy / start.w * view.viewport.xy * 0.5;
+    let b = end.xy / end.w * view.viewport.xy * 0.5;
+    let segment = b - a;
+    let span_squared = dot(segment, segment);
+    var t = select(1.0, 0.0, start.w <= end.w);
+    if span_squared > AXIAL_EPSILON {
+        t = clamp(dot(input.pixel - a, segment) / span_squared, 0.0, 1.0);
+    }
+    let local = (input.pixel - mix(a, b, t)) / input.start_radius.w;
+    let height_squared = 1.0 - dot(local, local);
+    if height_squared < 0.0 { discard; }
 
-    // Intersect the curved side using the closest radial vector for thin tubes.
-    if speed > PARALLEL_EPSILON {
-        let along = -dot(radial_origin, radial_direction) / speed;
-        let closest = radial_origin + along * radial_direction;
-        let chord = (radius * radius - dot(closest, closest)) / speed;
-        if chord >= 0.0 {
-            for (var root = 0u; root < 2u; root += 1u) {
-                let candidate = along + select(-sqrt(chord), sqrt(chord), root == 1u);
-                let height = axial_origin + candidate * axial_direction;
-                if candidate > 0.0 && candidate < distance && height >= 0.0 && height <= length {
-                    distance = candidate;
-                    normal = normalize(radial_origin + candidate * radial_direction);
-                }
-            }
-        }
+    // Undo perspective interpolation so depth follows the actual world centerline.
+    let world_t = t * start.w / mix(end.w, start.w, t);
+    let center = mix(input.start_radius.xyz, input.end, world_t);
+    let projected_center = view.clip_from_world * vec4<f32>(center, 1.0);
+    let horizontal = vec3<f32>(view.clip_from_world[0].x,
+        view.clip_from_world[1].x, view.clip_from_world[2].x);
+    let vertical = vec3<f32>(view.clip_from_world[0].y,
+        view.clip_from_world[1].y, view.clip_from_world[2].y);
+    let right = normalize(horizontal);
+    let up = normalize(vertical);
+    let front = cross(right, up);
+    let axis = normalize(input.end - input.start_radius.xyz);
+    var facing = front - axis * dot(front, axis);
+    if dot(facing, facing) <= AXIAL_EPSILON {
+        facing = front;
     }
 
-    // Close the ends so axial and inside views retain a solid surface.
-    if abs(axial_direction) > PARALLEL_EPSILON {
-        for (var cap = 0u; cap < 2u; cap += 1u) {
-            let height = select(0.0, length, cap == 1u);
-            let candidate = (height - axial_origin) / axial_direction;
-            let radial = radial_origin + candidate * radial_direction;
-            if candidate > 0.0 && candidate < distance && dot(radial, radial) <= radius * radius {
-                distance = candidate;
-                normal = select(-axis, axis, cap == 1u);
-            }
-        }
-    }
-    if distance == NO_HIT { discard; }
-
-    let point = view.eye.xyz + distance * direction;
+    // Cylindrical lighting and rounded ends share constant-pixel radial coordinates.
+    let normal = normalize(right * local.x + up * local.y
+        + normalize(facing) * sqrt(height_squared));
+    let radius = input.start_radius.w * 2.0 * projected_center.w
+        / (view.viewport.y * length(vertical));
+    let point = center + normal * radius;
     let projected = view.clip_from_world * vec4<f32>(point, 1.0);
     let depth = projected.z / projected.w;
     if depth < 0.0 || depth > 1.0 { discard; }

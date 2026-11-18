@@ -2,7 +2,7 @@ use {
     super::{QUAD, WorldView},
     crate::scene::Tube,
     bytemuck::{Pod, Zeroable},
-    glam::{Mat4, Vec2},
+    glam::{Mat4, Vec2, Vec4},
     wgpu::util::DeviceExt,
 };
 
@@ -18,47 +18,54 @@ pub(super) struct TubeRenderer {
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(super) struct Vertex {
     position: [f32; 2],
-    ray_point: [f32; 3],
     start_radius: [f32; 4],
     end: [f32; 3],
     color: [f32; 4],
 }
 
-pub(super) fn build(tube: &Tube, clip_from_world: Mat4) -> [Vertex; 6] {
-    let center = (tube.start + tube.end) * 0.5;
-    let half_extent = (tube.end - tube.start).abs() * 0.5 + tube.radius;
-    let center = clip_from_world * center.extend(1.0);
-    let extent = clip_from_world.x_axis.abs() * half_extent.x
-        + clip_from_world.y_axis.abs() * half_extent.y
-        + clip_from_world.z_axis.abs() * half_extent.z;
-    let mut min = -Vec2::ONE;
-    let mut max = Vec2::ONE;
-
-    // Cover the cylinder's projected bounds, including views along its axis.
-    if center.w > extent.w && center.z > extent.z {
-        let low = (center - extent).truncate().truncate();
-        let high = (center + extent).truncate().truncate();
-        min = (low / (center.w - extent.w))
-            .min(low / (center.w + extent.w))
-            .clamp(-Vec2::ONE, Vec2::ONE);
-        max = (high / (center.w - extent.w))
-            .max(high / (center.w + extent.w))
-            .clamp(-Vec2::ONE, Vec2::ONE);
+pub(super) fn build(tube: &Tube, clip_from_world: Mat4, viewport: Vec2) -> Option<[Vertex; 6]> {
+    let mut ends = [tube.start, tube.end];
+    let mut points = ends.map(|point| clip_from_world * point.extend(1.0));
+    if points.iter().any(|point| !point.is_finite())
+        || !viewport.is_finite()
+        || viewport.min_element() <= 0.0
+        || !tube.radius.is_finite()
+        || tube.radius <= 0.0
+        || tube.start == tube.end
+    {
+        return None;
     }
 
-    let world_from_clip = clip_from_world.inverse();
-    QUAD.map(|[x, y]| {
-        let position = min + (Vec2::new(x, y) + Vec2::splat(0.5)) * (max - min);
-        Vertex {
-            position: position.to_array(),
-            ray_point: world_from_clip
-                .project_point3(position.extend(1.0))
-                .to_array(),
-            start_radius: tube.start.extend(tube.radius).to_array(),
-            end: tube.end.to_array(),
-            color: tube.color,
+    // Clip the centerline before division; retain matching world points for surface depth.
+    for plane in [Vec4::Z, Vec4::new(0.0, 0.0, -1.0, 1.0)] {
+        let distances = points.map(|point| point.dot(plane));
+        if distances.iter().all(|distance| *distance < 0.0) {
+            return None;
         }
-    })
+        for index in 0..2 {
+            if distances[index] < 0.0 {
+                let t = distances[index] / (distances[index] - distances[1 - index]);
+                points[index] = points[index].lerp(points[1 - index], t);
+                ends[index] = ends[index].lerp(ends[1 - index], t);
+            }
+        }
+    }
+    if points.iter().any(|point| point.w <= 0.0) || ends[0] == ends[1] {
+        return None;
+    }
+
+    let [start, end] = points.map(|point| point.truncate().truncate() / point.w);
+    let extent = Vec2::splat(tube.radius * 2.0) / viewport;
+    let min = start.min(end) - extent;
+    let max = start.max(end) + extent;
+
+    // A pixel-expanded rectangle covers the shaded tube and its rounded ends.
+    Some(QUAD.map(|[x, y]| Vertex {
+        position: (min + (Vec2::new(x, y) + Vec2::splat(0.5)) * (max - min)).to_array(),
+        start_radius: ends[0].extend(tube.radius).to_array(),
+        end: ends[1].to_array(),
+        color: tube.color,
+    }))
 }
 
 impl TubeRenderer {
@@ -81,7 +88,7 @@ impl TubeRenderer {
                 buffers: &[wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<Vertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x3, 2 => Float32x4, 3 => Float32x3, 4 => Float32x4],
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x4, 2 => Float32x3, 3 => Float32x4],
                 }],
             },
             fragment: Some(wgpu::FragmentState {
@@ -167,18 +174,86 @@ mod tests {
     use {super::*, glam::Vec3};
 
     #[test]
+    fn tubes_keep_pixel_width() {
+        for (physical, scale) in [
+            (Vec2::new(800.0, 600.0), 1.0),
+            (Vec2::new(1600.0, 1200.0), 2.0),
+            (Vec2::new(600.0, 900.0), 1.0),
+        ] {
+            let viewport = physical / scale;
+            let projection = Mat4::perspective_rh(0.8, viewport.x / viewport.y, 0.1, 100.0);
+            for depths in [[2.0, 2.0], [5.0, 10.0], [20.0, 5.0]] {
+                let tube = Tube {
+                    start: Vec3::new(-0.5, 0.0, -depths[0]),
+                    end: Vec3::new(0.5, 0.0, -depths[1]),
+                    radius: 1.0,
+                    color: [1.0; 4],
+                };
+                let vertices = build(&tube, projection, viewport).unwrap();
+                let min = Vec2::from_array(vertices[0].position);
+                let max = Vec2::from_array(vertices[2].position);
+                assert!(((max.y - min.y) * viewport.y * 0.5 - 2.0).abs() < 0.001);
+            }
+        }
+    }
+
+    #[test]
     fn quads_cover_projected_tubes() {
-        let projection = Mat4::perspective_rh(45.0_f32.to_radians(), 1.6, 0.1, 200.0);
+        let viewport = Vec2::new(800.0, 600.0);
+        let projection = Mat4::perspective_rh(0.8, viewport.x / viewport.y, 0.1, 100.0);
+        for (start, end) in [
+            (Vec3::new(-2.0, 0.0, -5.0), Vec3::new(2.0, 0.0, -5.0)),
+            (Vec3::new(0.0, 0.0, -2.0), Vec3::new(0.0, 0.0, -5.0)),
+            (Vec3::new(2.0, -1.0, -5.0), Vec3::new(3.0, 1.0, -3.0)),
+            (Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.0, 1.0, -3.0)),
+            (Vec3::new(0.0, 1.0, -3.0), Vec3::new(0.0, 0.0, 1.0)),
+            (Vec3::new(0.0, 0.0, -200.0), Vec3::new(0.0, 1.0, -3.0)),
+        ] {
+            let tube = Tube {
+                start,
+                end,
+                radius: 1.0,
+                color: [1.0; 4],
+            };
+            let vertices = build(&tube, projection, viewport).unwrap();
+            let min = Vec2::from_array(vertices[0].position);
+            let max = Vec2::from_array(vertices[2].position);
+            let start = Vec3::from_array(vertices[0].start_radius[..3].try_into().unwrap());
+            let end = Vec3::from_array(vertices[0].end);
+            for point in [start, end] {
+                let clip = projection * point.extend(1.0);
+                assert!(clip.is_finite() && clip.w > 0.0);
+                assert!(clip.z / clip.w >= -0.00001 && clip.z / clip.w <= 1.00001);
+            }
+
+            // Sample the projected centerline and circular end coverage, including axial views.
+            for step in 0..=16 {
+                let center = projection
+                    .project_point3(start.lerp(end, step as f32 / 16.0))
+                    .truncate();
+                for slice in 0..32 {
+                    let angle = slice as f32 / 32.0 * std::f32::consts::TAU;
+                    let point =
+                        center + Vec2::new(angle.cos(), angle.sin()) * tube.radius * 2.0 / viewport;
+                    assert!(point.cmpge(min - Vec2::splat(0.0001)).all());
+                    assert!(point.cmple(max + Vec2::splat(0.0001)).all());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tubes_reject_hidden_segments() {
+        let viewport = Vec2::new(800.0, 600.0);
+        let projection = Mat4::perspective_rh(0.8, viewport.x / viewport.y, 0.1, 100.0);
         for (start, end, radius) in [
-            (
-                Vec3::new(-2.0, 0.0, -5.0),
-                Vec3::new(2.0, 0.0, -5.0),
-                0.0125,
-            ),
-            (Vec3::new(0.0, 0.0, -2.0), Vec3::new(0.0, 0.0, -5.0), 0.5),
-            (Vec3::new(2.0, -1.0, -5.0), Vec3::new(3.0, 1.0, -3.0), 0.25),
-            (Vec3::new(0.0, 0.0, -0.05), Vec3::new(0.0, 1.0, -3.0), 0.08),
-            (-Vec3::Y, Vec3::Y, 1.0),
+            (Vec3::Z, Vec3::Z * 2.0, 1.0),
+            (Vec3::Z * -101.0, Vec3::Z * -200.0, 1.0),
+            (Vec3::Z * -0.01, Vec3::Z * -0.05, 1.0),
+            (Vec3::Z * -5.0, Vec3::Z * -5.0, 1.0),
+            (Vec3::Z * -5.0, Vec3::Z * -10.0, 0.0),
+            (Vec3::Z * -5.0, Vec3::Z * -10.0, f32::NAN),
+            (Vec3::NAN, Vec3::Z * -10.0, 1.0),
         ] {
             let tube = Tube {
                 start,
@@ -186,39 +261,7 @@ mod tests {
                 radius,
                 color: [1.0; 4],
             };
-            let vertices = build(&tube, projection);
-            let min = Vec2::from_array(vertices[0].position);
-            let max = Vec2::from_array(vertices[2].position);
-            for vertex in vertices {
-                let projected = projection.project_point3(Vec3::from_array(vertex.ray_point));
-                assert!(
-                    projected
-                        .truncate()
-                        .abs_diff_eq(Vec2::from_array(vertex.position), 0.0001)
-                );
-            }
-
-            // Sample both rims and the curved side to catch oblique clipping.
-            let axis = (end - start).normalize();
-            let x = axis.any_orthonormal_vector();
-            let y = axis.cross(x);
-            for step in 0..=16 {
-                let center = start.lerp(end, step as f32 / 16.0);
-                for slice in 0..32 {
-                    let angle = slice as f32 / 32.0 * std::f32::consts::TAU;
-                    let point = center + radius * (x * angle.cos() + y * angle.sin());
-                    let clip = projection * point.extend(1.0);
-                    if clip.w <= 0.0 || clip.z < 0.0 || clip.z > clip.w {
-                        continue;
-                    }
-                    let point = clip.truncate().truncate() / clip.w;
-                    if point.abs().max_element() > 1.0 {
-                        continue;
-                    }
-                    assert!(point.cmpge(min - Vec2::splat(0.0001)).all());
-                    assert!(point.cmple(max + Vec2::splat(0.0001)).all());
-                }
-            }
+            assert!(build(&tube, projection, viewport).is_none());
         }
     }
 }

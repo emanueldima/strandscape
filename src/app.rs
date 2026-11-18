@@ -165,8 +165,10 @@ impl App {
         }
     }
 
-    pub(crate) fn zoom(&mut self, scroll: f32) {
-        self.output.scene.camera.zoom(scroll);
+    pub(crate) fn zoom(&mut self, scroll: f32, x: f32, y: f32) {
+        self.output
+            .scene
+            .zoom_at(Vec2::new(x, y), self.viewport, scroll);
     }
 
     pub(crate) fn scroll_timeline(&mut self, x: f32, y: f32, delta: f32) -> Result<bool, AppError> {

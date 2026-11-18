@@ -18,44 +18,26 @@ pub(super) struct SphereRenderer {
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(super) struct Vertex {
     position: [f32; 2],
-    ray_point: [f32; 3],
+    local: [f32; 2],
     center_radius: [f32; 4],
     color: [f32; 4],
 }
 
-pub(super) fn build(sphere: &Sphere, clip_from_world: Mat4) -> [Vertex; 6] {
-    let center = clip_from_world * sphere.center.extend(1.0);
-    let extent = (clip_from_world.x_axis.abs()
-        + clip_from_world.y_axis.abs()
-        + clip_from_world.z_axis.abs())
-        * sphere.radius;
-    let mut min = -Vec2::ONE;
-    let mut max = Vec2::ONE;
+pub(super) fn build(sphere: &Sphere, clip_from_world: Mat4, viewport: Vec2) -> Option<[Vertex; 6]> {
+    let (center, radius) = sphere.project(clip_from_world, viewport)?;
+    let anchor = center.truncate().truncate() / center.w;
+    let extent = Vec2::splat(sphere.radius * 2.0) / viewport;
 
-    // Bound the projected sphere conservatively; near-plane crossings use the viewport.
-    if center.w > extent.w && center.z > extent.z {
-        let low = (center - extent).truncate().truncate();
-        let high = (center + extent).truncate().truncate();
-        min = (low / (center.w - extent.w))
-            .min(low / (center.w + extent.w))
-            .clamp(-Vec2::ONE, Vec2::ONE);
-        max = (high / (center.w - extent.w))
-            .max(high / (center.w + extent.w))
-            .clamp(-Vec2::ONE, Vec2::ONE);
-    }
-
-    let world_from_clip = clip_from_world.inverse();
-    QUAD.map(|[x, y]| {
-        let position = min + (Vec2::new(x, y) + Vec2::splat(0.5)) * (max - min);
+    // Expand a world anchor in pixels; the shader supplies spherical shading and depth.
+    Some(QUAD.map(|[x, y]| {
+        let local = Vec2::new(x, y) * 2.0;
         Vertex {
-            position: position.to_array(),
-            ray_point: world_from_clip
-                .project_point3(position.extend(1.0))
-                .to_array(),
-            center_radius: sphere.center.extend(sphere.radius).to_array(),
+            position: (anchor + local * extent).to_array(),
+            local: local.to_array(),
+            center_radius: sphere.center.extend(radius).to_array(),
             color: sphere.color,
         }
-    })
+    }))
 }
 
 impl SphereRenderer {
@@ -78,7 +60,7 @@ impl SphereRenderer {
                 buffers: &[wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<Vertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x3, 2 => Float32x4, 3 => Float32x4],
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4],
                 }],
             },
             fragment: Some(wgpu::FragmentState {
@@ -164,54 +146,52 @@ mod tests {
     use {super::*, glam::Vec3};
 
     #[test]
-    fn quads_cover_projected_spheres() {
-        let projection = Mat4::perspective_rh(45.0_f32.to_radians(), 1.6, 0.1, 200.0);
-        for (center, radius) in [
-            (Vec3::new(0.0, 0.0, -5.0), 0.08),
-            (Vec3::new(2.0, 1.0, -5.0), 0.5),
-            (Vec3::new(-2.0, -1.0, -5.0), 0.5),
-            (Vec3::new(0.0, 0.0, -0.11), 0.08),
-            (Vec3::ZERO, 1.0),
+    fn spheres_keep_pixel_size() {
+        for (physical, scale) in [
+            (Vec2::new(800.0, 600.0), 1.0),
+            (Vec2::new(1600.0, 1200.0), 2.0),
+            (Vec2::new(600.0, 900.0), 1.0),
+        ] {
+            let viewport = physical / scale;
+            let projection = Mat4::perspective_rh(0.8, viewport.x / viewport.y, 0.1, 100.0);
+            for depth in [2.0, 5.0, 20.0] {
+                for radius in [4.0, 6.0] {
+                    let sphere = Sphere {
+                        center: Vec3::new(0.2, -0.1, -depth),
+                        radius,
+                        color: [1.0; 4],
+                    };
+                    let vertices = build(&sphere, projection, viewport).unwrap();
+                    let min = Vec2::from_array(vertices[0].position);
+                    let max = Vec2::from_array(vertices[2].position);
+                    let size = (max - min) * viewport * 0.5;
+                    assert!(size.abs_diff_eq(Vec2::splat(radius * 2.0), 0.001));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn spheres_clip_invalid_anchors() {
+        let viewport = Vec2::new(800.0, 600.0);
+        let projection = Mat4::perspective_rh(0.8, viewport.x / viewport.y, 0.1, 100.0);
+        for (z, radius, visible) in [
+            (-5.0, 4.0, true),
+            (-0.11, 4.0, true),
+            (-0.05, 4.0, false),
+            (0.0, 4.0, false),
+            (1.0, 4.0, false),
+            (-101.0, 4.0, false),
+            (f32::NAN, 4.0, false),
+            (-5.0, 0.0, false),
+            (-5.0, f32::NAN, false),
         ] {
             let sphere = Sphere {
-                center,
+                center: Vec3::Z * z,
                 radius,
                 color: [1.0; 4],
             };
-            let vertices = build(&sphere, projection);
-            let min = Vec2::from_array(vertices[0].position);
-            let max = Vec2::from_array(vertices[2].position);
-            for vertex in vertices {
-                let projected = projection.project_point3(Vec3::from_array(vertex.ray_point));
-                assert!(
-                    projected
-                        .truncate()
-                        .abs_diff_eq(Vec2::from_array(vertex.position), 0.0001)
-                );
-            }
-
-            // Sample the sphere surface, including silhouettes and near-plane crossings.
-            for latitude in 0..=16 {
-                let pitch = latitude as f32 / 16.0 * std::f32::consts::PI;
-                for longitude in 0..32 {
-                    let yaw = longitude as f32 / 32.0 * std::f32::consts::TAU;
-                    let normal = Vec3::new(
-                        pitch.sin() * yaw.cos(),
-                        pitch.cos(),
-                        pitch.sin() * yaw.sin(),
-                    );
-                    let clip = projection * (center + normal * radius).extend(1.0);
-                    if clip.w <= 0.0 || clip.z < 0.0 || clip.z > clip.w {
-                        continue;
-                    }
-                    let point = clip.truncate().truncate() / clip.w;
-                    if point.abs().max_element() > 1.0 {
-                        continue;
-                    }
-                    assert!(point.cmpge(min - Vec2::splat(0.0001)).all());
-                    assert!(point.cmple(max + Vec2::splat(0.0001)).all());
-                }
-            }
+            assert_eq!(build(&sphere, projection, viewport).is_some(), visible);
         }
     }
 }

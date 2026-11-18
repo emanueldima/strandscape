@@ -2,6 +2,15 @@
 
 ## 2026-11-18
 
+- Request: preserve the map point beneath the cursor while zooming.
+- Browser input now forwards cursor coordinates through web/app to scene surface picking. Camera zoom scales around the nearest visible terrain/water hit, preserving angle and distance limits; a map miss retains centered zoom. Added failing-then-passing water and sloping-terrain regressions for tilted views, viewport shapes, and zoom limits.
+
+- Request: give hovering event dots and tubes the same zoom-independent sizing as places.
+- Projected sphere and tube impostors now use CSS-pixel silhouettes with reconstructed shading and surface depth; tubes use perspective-correct centerline depth and rounded ends. Event picking matches the sphere silhouette and surface depth. Set event diameter to 8 px (12 selected) and connection/stem thickness to 2 px. Added failing-then-passing sizing/picking regressions and clipping/coverage checks; updated configuration documentation.
+
+- Request: keep place markers and labels fixed in size through zoom, like coastlines.
+- Overlay transforms now project world anchors with rotated CSS-pixel geometry and offsets, retaining map alignment and tilt foreshortening. Picking inverts the same projected bounds. Set disc diameter to 8 px, label font size to 12 px, and gap to 2 px; added failing-then-passing sizing/picking regressions and zoom/offset/clipping coverage. Updated configuration documentation.
+
 - Request: keep map lines constant in thickness and add a top-right FPS counter.
 - Added world-positioned strokes with CSS-pixel widths. A pure renderer module clips depth and expands projected segments and round caps through the existing triangle pipeline; coastlines and rivers default to 1 px. Added zoom, rotation, display-scale, clipping, and stroke coverage checks. Browser FPS counts rendered frames every 500 ms, preserving on-demand redraws.
 

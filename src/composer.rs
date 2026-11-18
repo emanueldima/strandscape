@@ -182,13 +182,10 @@ mod tests {
                     panic!("missing place name")
                 };
                 assert_eq!(label.transform.space, Space::Overlay);
-                assert!(
-                    (label.transform.translation.x
-                        - point.x
-                        - dot.radius
-                        - settings.layout.text.label_gap)
-                        .abs()
-                        < 1e-6
+                assert_eq!(label.transform.translation, *point);
+                assert_eq!(
+                    label.transform.offset,
+                    Vec2::new(dot.radius + settings.layout.text.label_gap, dot.radius)
                 );
                 assert!(settings.layout.text.label_gap < dot.radius);
             }
@@ -246,7 +243,7 @@ mod tests {
             }
         }
         assert!(highest > 1_000.0 * style.map.terrain.elevation_scale);
-        assert!(highest < style.events.height_base - style.events.radius);
+        assert!(highest < style.events.height_base);
     }
 
     #[test]
@@ -369,8 +366,8 @@ mod tests {
         let geography = geography();
         let data = Dataset::parse(include_bytes!("../data/einstein.json")).unwrap();
         let mut settings = config::load(config::Kind::Light).unwrap();
-        settings.layout.events.radius = 0.08;
-        settings.layout.line_width = 0.05;
+        settings.layout.events.radius = 5.0;
+        settings.layout.line_width = 3.0;
         settings.layout.timeline.label_size = 18.0;
         settings.theme.opacity.tubes = 0.8;
         let output = build(
@@ -387,9 +384,9 @@ mod tests {
         .unwrap();
         for item in &output.scene.items {
             match item {
-                Item::Sphere(sphere) => assert_eq!(sphere.radius, 0.08),
+                Item::Sphere(sphere) => assert_eq!(sphere.radius, 5.0),
                 Item::Tube(tube) => {
-                    assert_eq!(tube.radius, 0.025);
+                    assert_eq!(tube.radius, 1.5);
                     assert_eq!(tube.color[3], 0.8);
                 }
                 Item::Text(text)
@@ -567,27 +564,43 @@ mod tests {
 
         for orbit in [Vec2::ZERO, Vec2::new(0.2, 0.25)] {
             output.scene.camera.orbit(orbit);
-            let clip = transform.clip_from_local(
-                output
+            let mut expected = None;
+            for scroll in [0.0, -500.0, 900.0] {
+                output.scene.camera.zoom(scroll);
+                let projection = output
                     .scene
                     .camera
                     .clip_from_world(viewport.x / viewport.y)
-                    .unwrap(),
-                viewport,
-            );
-            let point = clip
-                .project_point3(glam::Vec3::new(50.0, -13.5, 0.0))
-                .truncate();
-            let hit = output
-                .scene
-                .pick(point, viewport, |index| {
-                    output.bindings.contains_key(&index)
-                })
-                .unwrap();
-            assert_eq!(hit.item, index);
-            assert!(
-                matches!(&output.bindings[&hit.item], Target::Place(id, center) if id == "ulm" && *center == place)
-            );
+                    .unwrap();
+                let clip = transform.clip_from_local(projection, viewport);
+                let anchor = projection.project_point3(place);
+                let origin = clip.project_point3(glam::Vec3::ZERO);
+                let offset = (origin - anchor).truncate() * viewport * 0.5;
+                if let Some(expected) = expected {
+                    assert!(offset.abs_diff_eq(expected, 0.001));
+                } else if orbit == Vec2::ZERO {
+                    assert!(offset.abs_diff_eq(transform.offset, 0.001));
+                    let width = (clip.project_point3(glam::Vec3::X * 100.0) - origin).truncate()
+                        * viewport
+                        * 0.5;
+                    assert!((width.length() - 100.0 * settings.layout.text.scale).abs() < 0.001);
+                }
+                expected = Some(offset);
+
+                let point = clip
+                    .project_point3(glam::Vec3::new(50.0, -13.5, 0.0))
+                    .truncate();
+                let hit = output
+                    .scene
+                    .pick(point, viewport, |index| {
+                        output.bindings.contains_key(&index)
+                    })
+                    .unwrap();
+                assert_eq!(hit.item, index);
+                assert!(
+                    matches!(&output.bindings[&hit.item], Target::Place(id, center) if id == "ulm" && *center == place)
+                );
+            }
         }
     }
 
@@ -725,9 +738,9 @@ mod tests {
                     assert_eq!(
                         radius,
                         if selected == Some(id.as_str()) {
-                            0.06
+                            6.0
                         } else {
-                            0.04
+                            4.0
                         }
                     );
                 } else {

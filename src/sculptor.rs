@@ -109,6 +109,7 @@ pub(crate) fn build(composition: &Composition, config: &Config<'_>) -> Result<Ou
         &composition.title,
         Transform {
             space: Space::Hud,
+            offset: Vec2::ZERO,
             translation: Vec3::new(layout.timeline.margin, -layout.timeline.margin, 0.0),
             rotation: Quat::IDENTITY,
             scale: Vec3::ONE,
@@ -244,6 +245,7 @@ pub(crate) fn build(composition: &Composition, config: &Config<'_>) -> Result<Ou
             items.push(Item::Dot(Dot {
                 transform: Transform {
                     space: Space::Overlay,
+                    offset: Vec2::ZERO,
                     translation: point,
                     rotation: floor_rotation,
                     scale: Vec3::ONE,
@@ -258,12 +260,11 @@ pub(crate) fn build(composition: &Composition, config: &Config<'_>) -> Result<Ou
                 &marker.label,
                 Transform {
                     space: Space::Overlay,
-                    translation: point
-                        + Vec3::new(
-                            layout.map.marker_size * 0.5 + layout.text.label_gap,
-                            SURFACE_OFFSET,
-                            -layout.map.marker_size * 0.5,
-                        ),
+                    offset: Vec2::new(
+                        layout.map.marker_size * 0.5 + layout.text.label_gap,
+                        layout.map.marker_size * 0.5,
+                    ),
+                    translation: point,
                     rotation: floor_rotation,
                     scale: Vec3::splat(layout.text.scale),
                 },
@@ -304,7 +305,7 @@ pub(crate) fn build(composition: &Composition, config: &Config<'_>) -> Result<Ou
             // Keep unknown events on the HUD while joining the surrounding located dots.
             continue;
         };
-        // Terrain moves the stem's foot; event height continues to encode only time.
+        // Keep event positions in world units; rendering sizes dots and tubes in pixels.
         let point = Vec3::new(ground.x, height, ground.z);
         tube(&mut items, ground, point, colors.stem.linear, settings);
         if let Some(previous) = previous {
@@ -336,6 +337,7 @@ pub(crate) fn build(composition: &Composition, config: &Config<'_>) -> Result<Ou
     items.push(Item::Plane(Plane {
         transform: Transform {
             space: Space::Hud,
+            offset: Vec2::ZERO,
             translation: Vec3::new(
                 config.viewport.x * 0.5,
                 -(top + config.viewport.y) * 0.5,
@@ -352,6 +354,7 @@ pub(crate) fn build(composition: &Composition, config: &Config<'_>) -> Result<Ou
         items.push(Item::Plane(Plane {
             transform: Transform {
                 space: Space::Hud,
+                offset: Vec2::ZERO,
                 translation: Vec3::new(layout.timeline.margin + line_width * 0.5, baseline, 0.0),
                 rotation: Quat::IDENTITY,
                 scale: Vec3::ONE,
@@ -370,6 +373,7 @@ pub(crate) fn build(composition: &Composition, config: &Config<'_>) -> Result<Ou
         items.push(Item::Dot(Dot {
             transform: Transform {
                 space: Space::Hud,
+                offset: Vec2::ZERO,
                 translation: position,
                 rotation: Quat::IDENTITY,
                 scale: Vec3::ONE,
@@ -391,6 +395,7 @@ pub(crate) fn build(composition: &Composition, config: &Config<'_>) -> Result<Ou
         items.push(Item::Plane(Plane {
             transform: Transform {
                 space: Space::Hud,
+                offset: Vec2::ZERO,
                 translation: position,
                 rotation: Quat::IDENTITY,
                 scale: Vec3::ONE,
@@ -409,6 +414,7 @@ pub(crate) fn build(composition: &Composition, config: &Config<'_>) -> Result<Ou
         items.push(Item::Text(Text {
             transform: Transform {
                 space: Space::Hud,
+                offset: Vec2::ZERO,
                 translation: position + Vec3::Y * layout.timeline.min_gap,
                 rotation: Quat::from_rotation_z(layout.timeline.label_angle.to_radians()),
                 scale: Vec3::ONE,
@@ -449,6 +455,7 @@ pub(crate) fn build(composition: &Composition, config: &Config<'_>) -> Result<Ou
             &label,
             Transform {
                 space: Space::Hud,
+                offset: Vec2::ZERO,
                 translation: Vec3::new(
                     layout.timeline.margin,
                     baseline + layout.timeline.height - layout.timeline.line_height,
@@ -577,6 +584,7 @@ fn plane(items: &mut Vec<Item>, position: Vec3, size: Vec2, rotation: Quat, colo
     items.push(Item::Plane(Plane {
         transform: Transform {
             space: Space::World,
+            offset: Vec2::ZERO,
             translation: position,
             rotation,
             scale: Vec3::ONE,
@@ -591,7 +599,7 @@ fn tube(items: &mut Vec<Item>, start: Vec3, end: Vec3, color: [f32; 4], settings
         return;
     }
 
-    // Use the line's half-width as radius to retain its diameter when shading it.
+    // Share the pixel thickness between event connections and vertical stems.
     items.push(Item::Tube(Tube {
         start,
         end,

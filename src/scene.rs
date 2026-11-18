@@ -3,7 +3,7 @@ use {
         camera::{Camera, Ray},
         text::{TextLayout, TextSpec},
     },
-    glam::{Mat4, Quat, Vec2, Vec3},
+    glam::{Mat2, Mat4, Quat, Vec2, Vec3, Vec4},
 };
 
 pub(crate) struct Scene {
@@ -34,6 +34,8 @@ pub(crate) enum Item {
 #[derive(Clone, Copy)]
 pub(crate) struct Transform {
     pub(crate) space: Space,
+    // Overlay offsets use pixels along the object's rotated axes, before local scaling.
+    pub(crate) offset: Vec2,
     pub(crate) translation: Vec3,
     pub(crate) rotation: Quat,
     pub(crate) scale: Vec3,
@@ -77,6 +79,7 @@ pub(crate) struct Dot {
 
 pub(crate) struct Sphere {
     pub(crate) center: Vec3,
+    // CSS pixels; the renderer reconstructs surface relief at the anchor's depth.
     pub(crate) radius: f32,
     pub(crate) color: [f32; 4],
 }
@@ -84,6 +87,7 @@ pub(crate) struct Sphere {
 pub(crate) struct Tube {
     pub(crate) start: Vec3,
     pub(crate) end: Vec3,
+    // CSS pixels along the entire projected centerline.
     pub(crate) radius: f32,
     pub(crate) color: [f32; 4],
 }
@@ -101,6 +105,39 @@ impl Scene {
         Self {
             camera: config.camera,
             items: config.items,
+        }
+    }
+
+    pub(crate) fn zoom_at(&mut self, point: Vec2, viewport: Vec2, scroll: f32) {
+        if !viewport.is_finite() || viewport.min_element() <= 0.0 {
+            return;
+        }
+        let Some(ray) = self.camera.ray(point, viewport.x / viewport.y) else {
+            return;
+        };
+        let Some(projection) = self.camera.clip_from_world(viewport.x / viewport.y) else {
+            return;
+        };
+
+        // Anchor to visible terrain or water, ignoring events, labels, and the HUD.
+        let anchor = self
+            .items
+            .iter()
+            .filter_map(|item| {
+                let distance = match item {
+                    Item::Mesh(mesh) => mesh.hit(&ray)?,
+                    Item::Plane(_) => item.hit(&ray, Space::World)?,
+                    _ => return None,
+                };
+                let anchor = ray.origin + ray.direction * distance;
+                let clip = projection * anchor.extend(1.0);
+                (clip.is_finite() && clip.w > 0.0 && clip.z >= 0.0 && clip.z <= clip.w)
+                    .then_some((distance, anchor))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        match anchor {
+            Some((_, anchor)) => self.camera.zoom_at(scroll, anchor),
+            None => self.camera.zoom(scroll),
         }
     }
 
@@ -138,68 +175,75 @@ impl Scene {
             return hud_hit;
         }
 
-        let ray = self.camera.ray(point, viewport.x / viewport.y)?;
-
-        // Match drawing priority while retaining real world coordinates for overlay hits.
-        [Space::Overlay, Space::World]
-            .into_iter()
-            .find_map(|space| {
-                self.items
-                    .iter()
-                    .enumerate()
-                    .filter(|(index, _)| eligible(*index))
-                    .filter_map(|(index, item)| {
-                        item.hit(&ray, space).map(|distance| (index, distance))
-                    })
-                    .min_by(|a, b| a.1.total_cmp(&b.1))
-                    .map(|(item, distance)| Hit {
-                        item,
-                        point: ray.origin + ray.direction * distance,
-                    })
-                    .filter(|hit| hit.point.is_finite())
+        let projection = self.camera.clip_from_world(viewport.x / viewport.y)?;
+        let overlay_hit = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| eligible(*index))
+            .filter_map(|(index, item)| {
+                item.overlay_hit(point, projection, viewport)
+                    .map(|(depth, anchor)| (index, depth, anchor))
             })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(item, _, point)| Hit { item, point });
+        if overlay_hit.is_some() {
+            return overlay_hit;
+        }
+
+        let ray = self.camera.ray(point, viewport.x / viewport.y)?;
+        self.items
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| eligible(*index))
+            .filter_map(|(index, item)| {
+                let point = match item {
+                    Item::Sphere(sphere) => sphere.hit(point, projection, viewport)?,
+                    _ => ray.origin + ray.direction * item.hit(&ray, Space::World)?,
+                };
+                point.is_finite().then_some(Hit { item: index, point })
+            })
+            .min_by(|a, b| {
+                let depth = |hit: &Hit| (projection * hit.point.extend(1.0)).w;
+                depth(a).total_cmp(&depth(b))
+            })
+    }
+}
+
+impl Mesh {
+    fn hit(&self, ray: &Ray) -> Option<f32> {
+        // Test both triangle faces; the nearest positive hit is the visible surface.
+        self.triangles
+            .iter()
+            .filter_map(|triangle| {
+                let [a, b, c] = triangle.map(|vertex| vertex.position);
+                let edge = b - a;
+                let other = c - a;
+                let cross = ray.direction.cross(other);
+                let determinant = edge.dot(cross);
+                if determinant.abs() <= f32::EPSILON {
+                    return None;
+                }
+                let offset = ray.origin - a;
+                let u = offset.dot(cross) / determinant;
+                if !(0.0..=1.0).contains(&u) {
+                    return None;
+                }
+                let cross = offset.cross(edge);
+                let v = ray.direction.dot(cross) / determinant;
+                if v < 0.0 || u + v > 1.0 {
+                    return None;
+                }
+                let distance = other.dot(cross) / determinant;
+                (distance.is_finite() && distance > 0.0).then_some(distance)
+            })
+            .min_by(f32::total_cmp)
     }
 }
 
 impl Item {
     fn hit(&self, ray: &Ray, space: Space) -> Option<f32> {
-        let (transform, min, max) = match self {
-            Self::Mesh(_) | Self::Tube(_) | Self::Stroke(_) => return None,
-            Self::Sphere(sphere) => {
-                if space != Space::World || !sphere.radius.is_finite() || sphere.radius <= 0.0 {
-                    return None;
-                }
-
-                // Find the nearest forward surface, including rays starting inside.
-                let offset = ray.origin - sphere.center;
-                let speed = ray.direction.length_squared();
-                let along = -offset.dot(ray.direction) / speed;
-                let closest = offset + ray.direction * along;
-                let chord = (sphere.radius * sphere.radius - closest.length_squared()) / speed;
-                if chord < 0.0 {
-                    return None;
-                }
-                let near = along - chord.sqrt();
-                let far = along + chord.sqrt();
-                let distance = if near > 0.0 { near } else { far };
-                return (distance.is_finite() && distance > 0.0).then_some(distance);
-            }
-            Self::Plane(plane) => (plane.transform, -plane.size * 0.5, plane.size * 0.5),
-            Self::Dot(dot) => (
-                dot.transform,
-                Vec2::splat(-dot.radius),
-                Vec2::splat(dot.radius),
-            ),
-            Self::Text(text) => {
-                text.background?;
-                let layout = text.layout.as_ref()?;
-                if layout.bounds.contains(&0.0) {
-                    return None;
-                }
-                let [min, max] = layout.pane_bounds().map(Vec2::from_array);
-                (text.transform, min, max)
-            }
-        };
+        let (transform, min, max) = self.bounds()?;
         if transform.space != space {
             return None;
         }
@@ -218,11 +262,99 @@ impl Item {
         }
 
         let point = (origin + direction * distance).truncate();
-        let inside = match self {
+        self.contains(point, min, max).then_some(distance)
+    }
+
+    fn overlay_hit(&self, point: Vec2, projection: Mat4, viewport: Vec2) -> Option<(f32, Vec3)> {
+        let (transform, min, max) = self.bounds()?;
+        if transform.space != Space::Overlay {
+            return None;
+        }
+        let clip = transform.clip_from_local(projection, viewport);
+        let origin = clip.w_axis;
+        if origin.w <= 0.0 || origin.z != 0.0 {
+            return None;
+        }
+
+        // Invert the drawing basis so zoom, tilt, and label offsets share hit bounds.
+        let basis = Mat2::from_cols(
+            clip.x_axis.truncate().truncate(),
+            clip.y_axis.truncate().truncate(),
+        );
+        if !basis.is_finite() || basis.determinant() == 0.0 {
+            return None;
+        }
+        let local = basis.inverse() * (point * origin.w - origin.truncate().truncate());
+        (local.is_finite() && self.contains(local, min, max))
+            .then_some((origin.w, transform.translation))
+    }
+
+    fn bounds(&self) -> Option<(Transform, Vec2, Vec2)> {
+        match self {
+            Self::Plane(plane) => Some((plane.transform, -plane.size * 0.5, plane.size * 0.5)),
+            Self::Dot(dot) => Some((
+                dot.transform,
+                Vec2::splat(-dot.radius),
+                Vec2::splat(dot.radius),
+            )),
+            Self::Text(text) => {
+                text.background?;
+                let layout = text.layout.as_ref()?;
+                if layout.bounds.contains(&0.0) {
+                    return None;
+                }
+                let [min, max] = layout.pane_bounds().map(Vec2::from_array);
+                Some((text.transform, min, max))
+            }
+            _ => None,
+        }
+    }
+
+    fn contains(&self, point: Vec2, min: Vec2, max: Vec2) -> bool {
+        match self {
             Self::Dot(dot) => point.length_squared() <= dot.radius * dot.radius,
             _ => point.cmpge(min).all() && point.cmple(max).all(),
-        };
-        inside.then_some(distance)
+        }
+    }
+}
+
+impl Sphere {
+    pub(crate) fn project(&self, projection: Mat4, viewport: Vec2) -> Option<(Vec4, f32)> {
+        let center = projection * self.center.extend(1.0);
+        if !center.is_finite()
+            || center.w <= 0.0
+            || center.z < 0.0
+            || center.z > center.w
+            || !self.radius.is_finite()
+            || self.radius <= 0.0
+            || !viewport.is_finite()
+            || viewport.min_element() <= 0.0
+        {
+            return None;
+        }
+
+        // Convert pixel relief to world depth without scaling the projected circle.
+        let focal = projection.row(1).truncate().length();
+        let radius = self.radius * 2.0 * center.w / (viewport.y * focal);
+        (radius.is_finite() && radius > 0.0).then_some((center, radius))
+    }
+
+    fn hit(&self, point: Vec2, projection: Mat4, viewport: Vec2) -> Option<Vec3> {
+        let (center, radius) = self.project(projection, viewport)?;
+        let local =
+            (point - center.truncate().truncate() / center.w) * viewport / (self.radius * 2.0);
+        let height = 1.0 - local.length_squared();
+        if !height.is_finite() || height < 0.0 {
+            return None;
+        }
+
+        // Match the shader's hemisphere normal and surface depth for occlusion ordering.
+        let right = projection.row(0).truncate().normalize();
+        let up = projection.row(1).truncate().normalize();
+        let normal = right * local.x + up * local.y + right.cross(up) * height.sqrt();
+        let surface = self.center + normal * radius;
+        let clip = projection * surface.extend(1.0);
+        (clip.z >= 0.0 && clip.z <= clip.w).then_some(surface)
     }
 }
 
@@ -232,10 +364,32 @@ impl Transform {
     }
 
     pub(crate) fn clip_from_local(self, clip_from_world: Mat4, viewport: Vec2) -> Mat4 {
+        if self.space == Space::Overlay {
+            let mut anchor = clip_from_world * self.translation.extend(1.0);
+            if !anchor.is_finite() || anchor.w <= 0.0 || anchor.z < 0.0 || anchor.z > anchor.w {
+                // Put all vertices beyond the far plane when their anchor is hidden.
+                return Mat4::from_cols(
+                    Vec4::ZERO,
+                    Vec4::ZERO,
+                    Vec4::ZERO,
+                    Vec4::new(0.0, 0.0, 2.0, 1.0),
+                );
+            }
+
+            // Strip focal scaling from camera axes; retain map rotation and foreshortening.
+            let right = clip_from_world.row(0).truncate().normalize();
+            let up = clip_from_world.row(1).truncate().normalize();
+            let [x, y] = [self.rotation * Vec3::X, self.rotation * Vec3::Y].map(|axis| {
+                let offset = Vec2::new(right.dot(axis), up.dot(axis)) * 2.0 / viewport * anchor.w;
+                offset.extend(0.0).extend(0.0)
+            });
+            anchor.z = 0.0;
+            anchor += x * self.offset.x + y * self.offset.y;
+            return Mat4::from_cols(x * self.scale.x, y * self.scale.y, Vec4::ZERO, anchor);
+        }
         let projection = match self.space {
             Space::World => clip_from_world,
-            // Keep world placement and perspective, but bring overlays in front of terrain.
-            Space::Overlay => Mat4::from_scale(Vec3::new(1.0, 1.0, 0.0)) * clip_from_world,
+            Space::Overlay => unreachable!(),
             // Depth zero keeps HUD text in front of world geometry.
             Space::Hud => Mat4::from_scale_rotation_translation(
                 Vec3::new(2.0 / viewport.x, 2.0 / viewport.y, 0.0),
@@ -253,6 +407,56 @@ mod tests {
         super::*,
         crate::{camera::CameraConfig, text::FontId},
     };
+
+    #[test]
+    fn zoom_keeps_water_point() {
+        let water = plane(
+            Vec3::ZERO,
+            Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+            Vec3::splat(10.0),
+        );
+        check_map_zoom(vec![water], 0.0, 0.0);
+    }
+
+    #[test]
+    fn zoom_keeps_terrain_point() {
+        let mut items = vec![plane(
+            Vec3::ZERO,
+            Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+            Vec3::splat(10.0),
+        )];
+        for height in [0.8, 0.4] {
+            let vertices = [
+                Vec3::new(-10.0, height - 0.4, -10.0),
+                Vec3::new(10.0, height + 0.4, -10.0),
+                Vec3::new(10.0, height + 0.4, 10.0),
+                Vec3::new(-10.0, height - 0.4, 10.0),
+            ];
+            items.push(Item::Mesh(Mesh {
+                triangles: [[0, 1, 2], [0, 2, 3]]
+                    .map(|indices| {
+                        indices.map(|index| MeshVertex {
+                            position: vertices[index],
+                            color: [1.0; 4],
+                        })
+                    })
+                    .to_vec(),
+            }));
+        }
+        check_map_zoom(items, 0.8, 0.04);
+    }
+
+    #[test]
+    fn zoom_miss_is_centered() {
+        let mut expected = scene(Vec::new());
+        let mut scene = scene(vec![plane(Vec3::ZERO, Quat::IDENTITY, Vec3::ONE)]);
+        expected.camera.zoom(-350.0);
+        scene.zoom_at(Vec2::splat(0.8), Vec2::new(800.0, 600.0), -350.0);
+        assert_eq!(
+            scene.camera.clip_from_world(1.0),
+            expected.camera.clip_from_world(1.0)
+        );
+    }
 
     #[test]
     fn picks_nearest_plane() {
@@ -277,29 +481,134 @@ mod tests {
     }
 
     #[test]
-    fn overlays_keep_projection() {
+    fn overlays_keep_pixel_size() {
+        for viewport in [Vec2::new(800.0, 600.0), Vec2::new(600.0, 900.0)] {
+            for orbit in [Vec2::ZERO, Vec2::new(0.12, 0.1)] {
+                let mut scene = scene(Vec::new());
+                scene.camera.orbit(orbit);
+                let transform = Transform {
+                    space: Space::Overlay,
+                    offset: Vec2::ZERO,
+                    translation: Vec3::new(0.3, 0.2, 0.4),
+                    rotation: Quat::IDENTITY,
+                    scale: Vec3::ONE,
+                };
+                let mut expected = None;
+                for scroll in [0.0, -500.0, 900.0] {
+                    scene.camera.zoom(scroll);
+                    let projection = scene
+                        .camera
+                        .clip_from_world(viewport.x / viewport.y)
+                        .unwrap();
+                    let clip = transform.clip_from_local(projection, viewport);
+                    let center = clip.project_point3(Vec3::ZERO);
+                    let anchor = projection.project_point3(transform.translation);
+                    assert!(center.truncate().abs_diff_eq(anchor.truncate(), TOLERANCE));
+                    assert_eq!(center.z, 0.0);
+
+                    let offsets = [Vec3::X * 8.0, Vec3::Y * 12.0].map(|local| {
+                        (clip.project_point3(local) - center).truncate() * viewport * 0.5
+                    });
+                    if orbit == Vec2::ZERO {
+                        assert!((offsets[0].length() - 8.0).abs() < TOLERANCE);
+                        assert!((offsets[1].length() - 12.0).abs() < TOLERANCE);
+                    }
+                    if let Some(expected) = expected {
+                        for (offset, expected) in offsets.into_iter().zip(expected) {
+                            assert!(offset.abs_diff_eq(expected, TOLERANCE));
+                        }
+                    }
+                    expected = Some(offsets);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn picks_pixel_sphere_bounds() {
         let viewport = Vec2::new(800.0, 600.0);
-        let mut scene = scene(Vec::new());
-        let transform = Transform {
-            space: Space::Overlay,
-            translation: Vec3::new(1.0, 0.4, 1.0),
-            rotation: Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
-            scale: Vec3::splat(0.2),
-        };
-        for orbit in [Vec2::ZERO, Vec2::new(0.2, 0.15)] {
-            scene.camera.orbit(orbit);
-            let projection = scene
-                .camera
-                .clip_from_world(viewport.x / viewport.y)
-                .unwrap();
-            let local = Vec3::new(0.3, -0.2, 0.0);
-            let world = (projection * transform.matrix()).project_point3(local);
-            let overlay = transform
-                .clip_from_local(projection, viewport)
-                .project_point3(local);
-            assert!(overlay.truncate().abs_diff_eq(world.truncate(), TOLERANCE));
-            assert_eq!(overlay.z, 0.0);
-            assert!(world.z > overlay.z);
+        let mut scene = scene(vec![Item::Sphere(Sphere {
+            center: Vec3::ZERO,
+            radius: 4.0,
+            color: [1.0; 4],
+        })]);
+        for scroll in [0.0, -500.0, 900.0] {
+            scene.camera.zoom(scroll);
+            for (offset, inside) in [
+                (Vec2::new(3.5, 0.0), true),
+                (Vec2::new(4.5, 0.0), false),
+                (Vec2::splat(3.0), false),
+            ] {
+                assert_eq!(
+                    scene
+                        .pick(offset * 2.0 / viewport, viewport, |_| true)
+                        .is_some(),
+                    inside
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn picks_pixel_overlay_bounds() {
+        let viewport = Vec2::new(800.0, 600.0);
+        let mut scene = scene(vec![Item::Dot(Dot {
+            transform: Transform {
+                space: Space::Overlay,
+                offset: Vec2::ZERO,
+                translation: Vec3::ZERO,
+                rotation: Quat::IDENTITY,
+                scale: Vec3::ONE,
+            },
+            radius: 4.0,
+            color: [1.0; 4],
+        })]);
+        for scroll in [0.0, -500.0, 900.0] {
+            scene.camera.zoom(scroll);
+            for (offset, inside) in [
+                (Vec2::new(3.5, 0.0), true),
+                (Vec2::new(4.5, 0.0), false),
+                (Vec2::splat(3.0), false),
+            ] {
+                assert_eq!(
+                    scene
+                        .pick(offset * 2.0 / viewport, viewport, |_| true)
+                        .is_some(),
+                    inside
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn overlays_clip_hidden_anchors() {
+        let viewport = Vec2::new(800.0, 600.0);
+        for (z, visible) in [(0.0, true), (7.0, false), (5.95, false), (-100.0, false)] {
+            let transform = Transform {
+                space: Space::Overlay,
+                offset: Vec2::ZERO,
+                translation: Vec3::Z * z,
+                rotation: Quat::IDENTITY,
+                scale: Vec3::ONE,
+            };
+            let scene = scene(vec![Item::Dot(Dot {
+                transform,
+                radius: 4.0,
+                color: [1.0; 4],
+            })]);
+            let clip = transform.clip_from_local(
+                scene
+                    .camera
+                    .clip_from_world(viewport.x / viewport.y)
+                    .unwrap(),
+                viewport,
+            );
+            let center = clip.project_point3(Vec3::ZERO);
+            assert_eq!(center.z == 0.0, visible);
+            assert_eq!(
+                scene.pick(Vec2::ZERO, viewport, |_| true).is_some(),
+                visible
+            );
         }
     }
 
@@ -311,6 +620,7 @@ mod tests {
             Item::Dot(Dot {
                 transform: Transform {
                     space: Space::Overlay,
+                    offset: Vec2::ZERO,
                     translation: Vec3::ZERO,
                     rotation: Quat::IDENTITY,
                     scale: Vec3::ONE,
@@ -433,7 +743,7 @@ mod tests {
         let viewport = Vec2::new(800.0, 600.0);
         let mut scene = scene(vec![Item::Sphere(Sphere {
             center: Vec3::ZERO,
-            radius: 1.0,
+            radius: 4.0,
             color: [1.0; 4],
         })]);
         for orbit in [Vec2::ZERO, Vec2::new(0.5, 0.0), Vec2::new(0.25, 0.2)] {
@@ -443,47 +753,36 @@ mod tests {
                 .ray(Vec2::ZERO, viewport.x / viewport.y)
                 .unwrap();
             let hit = scene.pick(Vec2::ZERO, viewport, |_| true).unwrap();
+            // A 90-degree field of view spans twice the camera depth in world units.
+            let radius = ray.origin.length() * 8.0 / viewport.y;
             assert_eq!(hit.item, 0);
-            assert!((hit.point.length() - 1.0).abs() < TOLERANCE);
+            assert!((hit.point.length() - radius).abs() < TOLERANCE);
             assert!(
-                (ray.origin.distance(hit.point) - (ray.origin.length() - 1.0)).abs() < TOLERANCE
+                (ray.origin.distance(hit.point) - (ray.origin.length() - radius)).abs() < TOLERANCE
             );
             assert!(scene.pick(Vec2::splat(0.9), viewport, |_| true).is_none());
         }
     }
 
     #[test]
-    fn sphere_roots_and_occlusion() {
-        let sphere = Item::Sphere(Sphere {
-            center: Vec3::ZERO,
-            radius: 1.0,
-            color: [1.0; 4],
-        });
-        for (origin, distance) in [
-            (Vec3::ZERO, Some(1.0)),
-            (Vec3::new(-2.0, 1.0, 0.0), Some(2.0)),
-            (Vec3::new(-2.0, 1.01, 0.0), None),
-            (Vec3::new(2.0, 0.0, 0.0), None),
-        ] {
-            let ray = Ray {
-                origin,
-                direction: Vec3::X,
-            };
-            assert_eq!(sphere.hit(&ray, Space::World), distance);
-            assert!(sphere.hit(&ray, Space::Hud).is_none());
-        }
-
-        // Pick the nearest surface, rather than the nearest center.
+    fn sphere_surface_and_occlusion() {
+        // A larger rear sphere can have the nearest surface despite its center depth.
         let mut scene = scene(vec![
-            sphere,
+            Item::Sphere(Sphere {
+                center: Vec3::ZERO,
+                radius: 40.0,
+                color: [1.0; 4],
+            }),
             Item::Sphere(Sphere {
                 center: Vec3::Z * 0.5,
-                radius: 0.2,
+                radius: 2.0,
                 color: [1.0; 4],
             }),
         ]);
         let viewport = Vec2::new(800.0, 600.0);
-        assert_eq!(scene.pick(Vec2::ZERO, viewport, |_| true).unwrap().item, 0);
+        let hit = scene.pick(Vec2::ZERO, viewport, |_| true).unwrap();
+        assert_eq!(hit.item, 0);
+        assert!((hit.point.z - 0.8).abs() < TOLERANCE);
         scene
             .items
             .push(plane(Vec3::Z * 2.0, Quat::IDENTITY, Vec3::ONE));
@@ -496,6 +795,7 @@ mod tests {
         for space in [Space::World, Space::Overlay, Space::Hud] {
             let transform = Transform {
                 space,
+                offset: Vec2::ZERO,
                 translation: if space == Space::Hud {
                     Vec3::new(120.0, -126.0, 0.0)
                 } else {
@@ -534,6 +834,7 @@ mod tests {
             for background in [None, Some([0.0; 4]), Some([1.0; 4])] {
                 let transform = Transform {
                     space,
+                    offset: Vec2::ZERO,
                     translation: if space == Space::Hud {
                         Vec3::new(120.0, -126.0, 0.0)
                     } else {
@@ -634,6 +935,7 @@ mod tests {
     fn hud_keeps_screen_coordinates() {
         let transform = Transform {
             space: Space::Hud,
+            offset: Vec2::ZERO,
             translation: Vec3::new(24.0, -24.0, 0.0),
             rotation: Quat::IDENTITY,
             scale: Vec3::ONE,
@@ -702,6 +1004,42 @@ mod tests {
 
     const TOLERANCE: f32 = 0.0001;
 
+    fn check_map_zoom(items: Vec<Item>, height: f32, slope: f32) {
+        let mut scene = scene(items);
+        for viewport in [Vec2::new(800.0, 600.0), Vec2::new(600.0, 900.0)] {
+            for orbit in [Vec2::ZERO, Vec2::new(0.12, 0.1)] {
+                for scroll in [-350.0, 350.0, -100_000.0, 100_000.0] {
+                    scene.camera = Camera::new(CameraConfig {
+                        position: Vec3::new(0.0, 6.0, 0.0),
+                        focus: Vec3::ZERO,
+                        vertical_fov: 45.0_f32.to_radians(),
+                        near: 0.01,
+                        far: 100.0,
+                    });
+                    scene.camera.orbit(orbit);
+                    let cursor = Vec2::new(0.35, -0.25);
+                    let aspect = viewport.x / viewport.y;
+                    let ray = scene.camera.ray(cursor, aspect).unwrap();
+                    let distance = (height + slope * ray.origin.x - ray.origin.y)
+                        / (ray.direction.y - slope * ray.direction.x);
+                    let anchor = ray.origin + ray.direction * distance;
+
+                    // The same water or sloping-terrain point must stay beneath the cursor.
+                    scene.zoom_at(cursor, viewport, scroll);
+                    let projected = scene
+                        .camera
+                        .clip_from_world(aspect)
+                        .unwrap()
+                        .project_point3(anchor);
+                    assert!(
+                        projected.truncate().abs_diff_eq(cursor, TOLERANCE),
+                        "cursor drift: height={height}, orbit={orbit:?}, scroll={scroll}, projected={projected:?}"
+                    );
+                }
+            }
+        }
+    }
+
     fn scene(items: Vec<Item>) -> Scene {
         Scene::new(SceneConfig {
             camera: Camera::new(CameraConfig {
@@ -719,6 +1057,7 @@ mod tests {
         Item::Plane(Plane {
             transform: Transform {
                 space: Space::World,
+                offset: Vec2::ZERO,
                 translation: position,
                 rotation,
                 scale,

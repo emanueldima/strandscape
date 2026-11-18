@@ -85,13 +85,7 @@ impl Renderer {
             tubes: Vec::new(),
             world_view: WorldView {
                 clip_from_world: clip_from_world.to_cols_array_2d(),
-                eye: scene
-                    .camera
-                    .ray(Vec2::ZERO, viewport.x / viewport.y)
-                    .ok_or(RenderError::InvalidView)?
-                    .origin
-                    .extend(1.0)
-                    .to_array(),
+                viewport: [viewport.x, viewport.y, 0.0, 0.0],
             },
             text: TextBatch {
                 runs: Vec::new(),
@@ -144,7 +138,9 @@ impl Renderer {
                     }
                 }
                 Item::Sphere(sphere) => {
-                    list.spheres.extend(sphere::build(sphere, clip_from_world));
+                    if let Some(vertices) = sphere::build(sphere, clip_from_world, viewport) {
+                        list.spheres.extend(vertices);
+                    }
                 }
                 Item::Tube(tube) => {
                     tubes.push(&*tube);
@@ -176,7 +172,9 @@ impl Renderer {
 
         sort_tubes(&mut tubes, clip_from_world);
         for tube in tubes {
-            list.tubes.extend(tube::build(tube, clip_from_world));
+            if let Some(vertices) = tube::build(tube, clip_from_world, viewport) {
+                list.tubes.extend(vertices);
+            }
         }
         sort_text(&mut list.text.runs);
         self.gpu.draw(&list)
@@ -221,7 +219,7 @@ impl From<Space> for Layer {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct WorldView {
     clip_from_world: [[f32; 4]; 4],
-    eye: [f32; 4],
+    viewport: [f32; 4],
 }
 
 struct TextBatch {
@@ -417,6 +415,7 @@ mod tests {
         let dot = Dot {
             transform: crate::scene::Transform {
                 space: Space::Overlay,
+                offset: Vec2::ZERO,
                 translation: Vec3::new(2.0, 3.0, 4.0),
                 rotation: glam::Quat::from_rotation_x(0.7),
                 scale: Vec3::ONE,

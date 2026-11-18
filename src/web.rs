@@ -60,8 +60,8 @@ impl WebApp {
         Ok(self.0.focus(x, y)?)
     }
 
-    pub fn zoom(&mut self, scroll: f32) {
-        self.0.zoom(scroll);
+    pub fn zoom(&mut self, scroll: f32, x: f32, y: f32) {
+        self.0.zoom(scroll, x, y);
     }
 
     pub fn scroll_timeline(&mut self, x: f32, y: f32, delta: f32) -> Result<bool, JsError> {

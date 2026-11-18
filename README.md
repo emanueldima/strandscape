@@ -80,6 +80,9 @@ Coastlines, lakes, rivers, place markers, and stem feet follow the same surface;
 event heights continue to encode time independently of terrain.
 Place markers are 50%-opacity discs with names close to their right. Their world-positioned
 overlay layer draws above terrain/events and below the HUD, so relief cannot hide them.
+Disc diameters (8 CSS pixels), label font sizes (12 CSS pixels), and gaps (2 CSS pixels)
+stay constant through zoom. Places share world anchors with pixel offsets; their rotated
+pixel axes retain map alignment and tilt foreshortening. Picking uses the same projection.
 Coastlines and rivers keep a constant 1 CSS-pixel thickness through zoom and rotation.
 The renderer expands their projected endpoints into round strokes using the existing
 triangle pipeline and depth testing.
@@ -113,7 +116,11 @@ The initial view looks straight down, with north at the top, and temporarily fit
 the whole world above the HUD timeline.
 Longitude and latitude determine horizontal position; elapsed time determines
 height across a shallow 0.9-unit span. Place names sit on the map; 3D events use
-shaded sphere impostors with surface depth and ray–sphere picking, without labels.
+shaded sphere impostors with surface depth and matching projected-circle picking, without labels.
+Event dots stay 8 CSS pixels across (12 when selected); connecting tubes and vertical stems
+stay 2 CSS pixels thick, including segments whose ends have different depths.
+The renderer expands projected anchors and centerlines in pixels; shaders reconstruct
+rounded surfaces for lighting and depth testing. Tube opacity and world positions are preserved.
 Only events, place markers, and place labels respond to 3D clicks; other clicks
 leave the view unchanged.
 A bottom HUD timeline uses flat dots for every event, with time-proportional gaps
@@ -142,7 +149,10 @@ The initial scale is 0.02 world units per kilometer; the bundled relief remains
 below the earliest events. Theme `colors.land`, `colors.foothill`, `colors.highland`, and `colors.peak`
 set the elevation palette.
 `layout.map.coastline_width` and `river_width` set stroke thickness in CSS pixels; theme `opacity.places`
-sets disc opacity, and `layout.text.label_gap` sets the gap to place names.
+sets disc opacity. `layout.map.marker_size` and `layout.text.label_gap` set the disc diameter
+and name gap in CSS pixels; `layout.text.size × layout.text.scale` sets place-label font size.
+`layout.events.radius` sets event-dot radius in CSS pixels; `layout.line_width` sets
+the thickness of both connecting tubes and vertical stems in CSS pixels.
 Event dots use `colors.event`; selected dots and their timeline label use
 `colors.selected_event`. Text uses separate palette colors.
 
