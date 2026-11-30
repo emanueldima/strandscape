@@ -29,7 +29,6 @@ pub(crate) struct Map {
     pub(crate) margin: f64,
     pub(crate) min_margin: f64,
     pub(crate) marker_size: f32,
-    pub(crate) coastline_width: f32,
     pub(crate) river_width: f32,
     pub(crate) terrain: Terrain,
 }
@@ -111,7 +110,6 @@ fn parse(json: &str, kind: Kind) -> Result<Config, ConfigError> {
         ("map.depth", layout.map.depth),
         ("map.min_margin", layout.map.min_margin),
         ("map.marker_size", f64::from(layout.map.marker_size)),
-        ("map.coastline_width", f64::from(layout.map.coastline_width)),
         ("map.river_width", f64::from(layout.map.river_width)),
         (
             "map.terrain.elevation_scale",

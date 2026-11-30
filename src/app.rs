@@ -55,7 +55,6 @@ impl App {
 
         let dataset = Dataset::parse(include_bytes!("../data/einstein.json"))?;
         let geography = geography::Dataset::parse(geography::Sources {
-            coastlines: include_bytes!("../data/coastlines.geojson"),
             land: include_bytes!("../data/land.geojson"),
             lakes: include_bytes!("../data/lakes.geojson"),
             rivers: include_bytes!("../data/rivers.geojson"),

@@ -305,7 +305,6 @@ mod tests {
                         north: 1.0,
                     },
                     markers: Vec::new(),
-                    coastlines: vec![[[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]],
                     rivers: vec![[[-1.0, 0.5, 0.0], [1.0, 0.5, 0.0]]],
                     land: Vec::new(),
                     lakes: Vec::new(),
@@ -332,31 +331,26 @@ mod tests {
                     .camera
                     .clip_from_world(viewport.x / viewport.y)
                     .unwrap();
-                for color in [
-                    settings.theme.colors.coastline.linear,
-                    settings.theme.colors.river.linear,
-                ] {
-                    let vertices = output
-                        .scene
-                        .items
-                        .iter()
-                        .find_map(|item| match item {
-                            Item::Stroke(line) if line.color == color => {
-                                stroke::build(line, clip, viewport)
-                            }
-                            _ => None,
-                        })
-                        .unwrap();
-                    let [a, b] = [0, 5].map(|index| {
-                        let point = glam::Vec4::from_array(vertices[index].position);
-                        point.truncate().truncate() / point.w * physical * 0.5
-                    });
-                    assert!(
-                        (a.distance(b) / scale_factor - 1.0).abs() < 0.001,
-                        "map width: {} CSS px",
-                        a.distance(b) / scale_factor
-                    );
-                }
+                let vertices = output
+                    .scene
+                    .items
+                    .iter()
+                    .find_map(|item| match item {
+                        Item::Stroke(line) if line.color == settings.theme.colors.river.linear => {
+                            stroke::build(line, clip, viewport)
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                let [a, b] = [0, 5].map(|index| {
+                    let point = glam::Vec4::from_array(vertices[index].position);
+                    point.truncate().truncate() / point.w * physical * 0.5
+                });
+                assert!(
+                    (a.distance(b) / scale_factor - 1.0).abs() < 0.001,
+                    "map width: {} CSS px",
+                    a.distance(b) / scale_factor
+                );
                 output.scene.camera.zoom(-100.0);
                 output.scene.camera.orbit(Vec2::new(0.1, 0.1));
             }
@@ -367,7 +361,6 @@ mod tests {
     fn world_fits_vertex_buffer() {
         let settings = config::load(config::Kind::Light).unwrap();
         let geography = geography::Dataset::parse(geography::Sources {
-            coastlines: include_bytes!("../../data/coastlines.geojson"),
             land: include_bytes!("../../data/land.geojson"),
             lakes: include_bytes!("../../data/lakes.geojson"),
             rivers: include_bytes!("../../data/rivers.geojson"),

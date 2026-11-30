@@ -1,5 +1,23 @@
 # Changelog
 
+## 2026-11-30
+
+- Request: remove coastlines and their supporting code.
+- Removed the bundled coastline dataset, loading, geography/composition fields, rendering, and width/color settings. Updated river-only checks and documentation; shared river geometry and strokes remain.
+
+- Request: mesh polygon interiors and full-tile terrain at elevation-pixel resolution, sharing terrain triangles with height lookup.
+- Added initial regressions for empty-tile elevation coverage and triangle-based point heights; both expose missing behavior before implementation.
+
+- Implemented a pure tile mesher with full-tile indexed terrain, pixel-centered samples, tile-clipped polygon fills, preserved holes and buffered rings, and terrain-face height lookup. Canonical grid crossings and shared integer clipping coordinates align equal-zoom seams; lines split at terrain diagonals. Added `i_overlay` and mesh coverage, subpixel-hole, relief, draping, and seam regressions.
+
+- Documented the mesh and lookup APIs; extended seam checks to matching boundary edges and added zoom-zero, polar, and maximum-zoom coverage checks.
+
+- Request: select tiles from the existing 3D camera while preserving the tile-fetching API.
+- Added pure `tile_selection::select_tiles` with an explicit planar map frame, conservative terrain-height bounds, fixed XYZ zoom, and an error on tile-budget overflow. Frustum-guided traversal handles tilted/horizon views and avoids enumerating the target zoom. Added camera coverage, clipping, elevation, boundary, validation, and budget tests; documented the standalone API. Camera, fetching, and rendering behavior are unchanged.
+
+- Request: fetch explicit OSM vector tiles with ground elevation on every vertex, preserve layer names and class/subclass, subdivide long segments, and cache recently used tiles.
+- Added a standalone `tiles` API with configurable OpenFreeMap/Mapzen sources, a browser byte-fetching adapter, portable vector/PNG decoding and elevation enrichment, and separate bounded LRU caches for completed tiles and elevation grids. Results share immutable lon/lat/elevation geometry through `Rc`; buffered features fetch neighboring elevation grids, polygon holes survive, and failures return errors. Added fixture and optional live-fetch checks plus the requested subdivision performance reminder.
+
 ## 2026-11-18
 
 - Request: preserve the map point beneath the cursor while zooming.

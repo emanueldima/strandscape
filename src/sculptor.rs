@@ -48,7 +48,6 @@ pub(crate) struct Entry {
 pub(crate) struct Map {
     pub(crate) bounds: Bounds,
     pub(crate) markers: Vec<Marker>,
-    pub(crate) coastlines: Vec<[[f64; 3]; 2]>,
     pub(crate) land: Vec<[[f64; 3]; 3]>,
     pub(crate) lakes: Vec<[[f64; 3]; 3]>,
     pub(crate) rivers: Vec<[[f64; 3]; 2]>,
@@ -205,33 +204,18 @@ pub(crate) fn build(composition: &Composition, config: &Config<'_>) -> Result<Ou
         }
 
         // All map layers share the event projection so locations stay aligned.
-        for (segments, color, width, offset) in [
-            (
-                &map.coastlines,
-                colors.coastline.linear,
-                layout.map.coastline_width,
-                SURFACE_OFFSET,
-            ),
-            (
-                &map.rivers,
-                colors.river.linear,
-                layout.map.river_width,
-                SURFACE_OFFSET,
-            ),
-        ] {
-            for segment in segments {
-                let points = segment.map(|[longitude, latitude, elevation]| {
-                    projection.project(latitude, longitude)
-                        + Vec3::Y * (elevation as f32 * elevation_scale + offset)
-                });
-                // Retain surface positions; rendering supplies constant pixel thickness.
-                items.push(Item::Stroke(Stroke {
-                    start: points[0],
-                    end: points[1],
-                    width_px: width,
-                    color,
-                }));
-            }
+        for segment in &map.rivers {
+            let points = segment.map(|[longitude, latitude, elevation]| {
+                projection.project(latitude, longitude)
+                    + Vec3::Y * (elevation as f32 * elevation_scale + SURFACE_OFFSET)
+            });
+            // Retain surface positions; rendering supplies constant pixel thickness.
+            items.push(Item::Stroke(Stroke {
+                start: points[0],
+                end: points[1],
+                width_px: layout.map.river_width,
+                color: colors.river.linear,
+            }));
         }
         for marker in &map.markers {
             let point = projection.project(marker.latitude, marker.longitude)
@@ -667,7 +651,6 @@ mod tests {
                         north: 1.0,
                     },
                     markers: Vec::new(),
-                    coastlines: Vec::new(),
                     land: vec![
                         [
                             [-1.0, 0.0, -100.0],
@@ -789,10 +772,6 @@ mod tests {
                         north: 1.0,
                     },
                     markers: Vec::new(),
-                    coastlines: vec![
-                        [[-1.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
-                        [[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
-                    ],
                     land: vec![[[-1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]]],
                     lakes: vec![[[-1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]]],
                     rivers: vec![
@@ -810,32 +789,27 @@ mod tests {
         )
         .unwrap();
         // Strokes retain the shared projection and have no event-selection bindings.
-        for (color, width) in [
-            (colors.coastline.linear, layout.map.coastline_width),
-            (colors.river.linear, layout.map.river_width),
-        ] {
-            let strokes: Vec<_> = output
-                .scene
-                .items
-                .iter()
-                .enumerate()
-                .filter_map(|(index, item)| {
-                    let Item::Stroke(stroke) = item else {
-                        return None;
-                    };
-                    (stroke.color == color).then_some((index, stroke))
-                })
-                .collect();
-            assert_eq!(strokes.len(), 2);
-            for (index, stroke) in &strokes {
-                assert_eq!(stroke.width_px, width);
-                assert!(!output.bindings.contains_key(index));
-            }
-            assert_eq!(strokes[0].1.start, Vec3::new(-4.0, SURFACE_OFFSET, 0.0));
-            assert_eq!(strokes[0].1.end, Vec3::new(0.0, SURFACE_OFFSET, 0.0));
-            assert_eq!(strokes[1].1.start, strokes[0].1.end);
-            assert_eq!(strokes[1].1.end, Vec3::new(0.0, SURFACE_OFFSET, -4.0));
+        let strokes: Vec<_> = output
+            .scene
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| {
+                let Item::Stroke(stroke) = item else {
+                    return None;
+                };
+                (stroke.color == colors.river.linear).then_some((index, stroke))
+            })
+            .collect();
+        assert_eq!(strokes.len(), 2);
+        for (index, stroke) in &strokes {
+            assert_eq!(stroke.width_px, layout.map.river_width);
+            assert!(!output.bindings.contains_key(index));
         }
+        assert_eq!(strokes[0].1.start, Vec3::new(-4.0, SURFACE_OFFSET, 0.0));
+        assert_eq!(strokes[0].1.end, Vec3::new(0.0, SURFACE_OFFSET, 0.0));
+        assert_eq!(strokes[1].1.start, strokes[0].1.end);
+        assert_eq!(strokes[1].1.end, Vec3::new(0.0, SURFACE_OFFSET, -4.0));
 
         let fills: Vec<_> = output
             .scene
@@ -953,7 +927,6 @@ mod tests {
                     north: 48.0,
                 },
                 markers: vec![place],
-                coastlines: Vec::new(),
                 land: Vec::new(),
                 lakes: Vec::new(),
                 rivers: Vec::new(),

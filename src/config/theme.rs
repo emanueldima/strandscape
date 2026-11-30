@@ -29,7 +29,6 @@ pub(crate) struct Colors {
     pub(crate) event: Color,
     pub(crate) selected_event: Color,
     pub(crate) stem: Color,
-    pub(crate) coastline: Color,
     pub(crate) land: Color,
     pub(crate) foothill: Color,
     pub(crate) highland: Color,

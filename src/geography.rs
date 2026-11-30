@@ -3,7 +3,6 @@ mod terrain;
 use {serde::Deserialize, std::cell::RefCell, thiserror::Error};
 
 pub(crate) struct Dataset {
-    coastlines: Vec<Vec<[f64; 2]>>,
     land: Vec<[[f64; 2]; 3]>,
     lakes: Vec<[[f64; 2]; 3]>,
     rivers: Vec<Vec<[f64; 2]>>,
@@ -12,7 +11,6 @@ pub(crate) struct Dataset {
 }
 
 pub(crate) struct Sources<'a> {
-    pub(crate) coastlines: &'a [u8],
     pub(crate) land: &'a [u8],
     pub(crate) lakes: &'a [u8],
     pub(crate) rivers: &'a [u8],
@@ -22,7 +20,6 @@ pub(crate) struct Sources<'a> {
 
 #[derive(Clone)]
 pub(crate) struct Layers {
-    pub(crate) coastlines: Vec<[[f64; 3]; 2]>,
     pub(crate) land: Vec<[[f64; 3]; 3]>,
     pub(crate) lakes: Vec<[[f64; 3]; 3]>,
     pub(crate) rivers: Vec<[[f64; 3]; 2]>,
@@ -48,7 +45,6 @@ pub(crate) enum DataError {
 impl Dataset {
     pub(crate) fn parse(sources: Sources<'_>) -> Result<Self, DataError> {
         Ok(Self {
-            coastlines: parse_lines(sources.coastlines)?,
             land: parse_fills(sources.land)?,
             lakes: parse_fills(sources.lakes)?,
             rivers: parse_lines(sources.rivers)?,
@@ -73,9 +69,6 @@ pub(crate) fn build(dataset: &Dataset, bounds: [f64; 4]) -> Layers {
     let layers = Layers {
         land,
         lakes: dataset.terrain.build(&dataset.lakes, bounds),
-        coastlines: dataset
-            .terrain
-            .lines(&clip_lines(&dataset.coastlines, bounds)),
         rivers: dataset.terrain.lines(&clip_lines(&dataset.rivers, bounds)),
     };
     *dataset.cache.borrow_mut() = Some(CachedLayers {
@@ -306,7 +299,6 @@ mod tests {
     #[test]
     fn reads_bundled_layers() {
         let dataset = Dataset::parse(Sources {
-            coastlines: include_bytes!("../data/coastlines.geojson"),
             land: include_bytes!("../data/land.geojson"),
             lakes: include_bytes!("../data/lakes.geojson"),
             rivers: include_bytes!("../data/rivers.geojson"),
@@ -316,13 +308,11 @@ mod tests {
         .unwrap();
         let bounds = [-85.0, 35.0, 25.0, 60.0];
         let layers = build(&dataset, bounds);
-        for segments in [&layers.coastlines, &layers.rivers] {
-            assert!(!segments.is_empty());
-            for &[longitude, latitude, elevation] in segments.iter().flatten() {
-                assert!(longitude >= bounds[0] - 1e-9 && longitude <= bounds[2] + 1e-9);
-                assert!(latitude >= bounds[1] - 1e-9 && latitude <= bounds[3] + 1e-9);
-                assert!((elevation - dataset.elevation([longitude, latitude])).abs() < 1e-6);
-            }
+        assert!(!layers.rivers.is_empty());
+        for &[longitude, latitude, elevation] in layers.rivers.iter().flatten() {
+            assert!(longitude >= bounds[0] - 1e-9 && longitude <= bounds[2] + 1e-9);
+            assert!(latitude >= bounds[1] - 1e-9 && latitude <= bounds[3] + 1e-9);
+            assert!((elevation - dataset.elevation([longitude, latitude])).abs() < 1e-6);
         }
         for triangles in [&layers.land, &layers.lakes] {
             assert!(!triangles.is_empty());

@@ -124,7 +124,6 @@ fn compose(dataset: &Dataset, config: &Config<'_>) -> Result<Composition, Compos
             [bounds.west, bounds.south, bounds.east, bounds.north],
         );
         Some(Map {
-            coastlines: layers.coastlines,
             land: layers.land,
             lakes: layers.lakes,
             rivers: layers.rivers,
@@ -1066,7 +1065,6 @@ mod tests {
 
     fn geography() -> geography::Dataset {
         geography::Dataset::parse(geography::Sources {
-            coastlines: include_bytes!("../data/coastlines.geojson"),
             land: include_bytes!("../data/land.geojson"),
             lakes: include_bytes!("../data/lakes.geojson"),
             rivers: include_bytes!("../data/rivers.geojson"),
