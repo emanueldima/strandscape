@@ -1,7 +1,8 @@
 use {
     super::*,
     std::{
-        future::Future,
+        cell::{Cell, RefCell},
+        future::{Future, poll_fn},
         task::{Context, Poll, Waker},
     },
 };
@@ -293,9 +294,9 @@ fn reuses_tiles_and_grids() {
         ..test_config()
     })
     .unwrap();
-    let mut calls = Vec::new();
-    let mut fetch = async |url: &str| {
-        calls.push(url.to_owned());
+    let calls = RefCell::new(Vec::new());
+    let fetch = async |url: &str| {
+        calls.borrow_mut().push(url.to_owned());
         if url == "metadata" {
             return Ok(metadata());
         }
@@ -305,10 +306,11 @@ fn reuses_tiles_and_grids() {
             png.clone()
         })
     };
-    let a = run(source.fetch_with(first, &mut fetch)).unwrap();
-    let again = run(source.fetch_with(first, &mut fetch)).unwrap();
+    let a = run(source.fetch_with(first, &fetch)).unwrap();
+    let again = run(source.fetch_with(first, &fetch)).unwrap();
     assert!(Rc::ptr_eq(&a, &again));
-    run(source.fetch_with(second, &mut fetch)).unwrap();
+    run(source.fetch_with(second, &fetch)).unwrap();
+    let calls = calls.borrow();
     assert_eq!(calls.iter().filter(|url| *url == "metadata").count(), 1);
     assert_eq!(
         calls
@@ -322,6 +324,47 @@ fn reuses_tiles_and_grids() {
         17
     );
     assert_eq!(a.layers.len(), 1);
+}
+
+#[test]
+fn requests_grids_together() {
+    let info = TileInfo {
+        zoom: 2,
+        x: 1,
+        y: 1,
+    };
+    let vector = vector_fixture("place", &[vec![[32, 32]]], Topology::Points, 256);
+    let png = png_fixture(|_, _| 42.0);
+    let mut source = TileSource::new(test_config()).unwrap();
+    let requested = Cell::new(0);
+    // Grid downloads stay pending for one poll, like real network requests.
+    let fetch = async |url: &str| {
+        if url == "metadata" {
+            return Ok(metadata());
+        }
+        if url.starts_with("vector/") {
+            return Ok(vector.clone());
+        }
+        requested.set(requested.get() + 1);
+        let mut polled = false;
+        poll_fn(|context| {
+            if std::mem::replace(&mut polled, true) {
+                return Poll::Ready(());
+            }
+            context.waker().wake_by_ref();
+            Poll::Pending
+        })
+        .await;
+        Ok(png.clone())
+    };
+    let mut future = Box::pin(source.fetch_with(info, &fetch));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(future.as_mut().poll(&mut context).is_pending());
+    assert_eq!(requested.get(), 9);
+    assert!(matches!(
+        future.as_mut().poll(&mut context),
+        Poll::Ready(Ok(_))
+    ));
 }
 
 #[test]
@@ -339,33 +382,33 @@ fn retries_and_evicts_tiles() {
         ..test_config()
     })
     .unwrap();
-    let mut fail = true;
-    let mut vectors = 0;
-    let mut elevations = 0;
-    let mut fetch = async |url: &str| {
+    let fail = Cell::new(true);
+    let vectors = Cell::new(0);
+    let elevations = Cell::new(0);
+    let fetch = async |url: &str| {
         if url == "metadata" {
             return Ok(metadata());
         }
         if url.starts_with("vector/") {
-            vectors += 1;
+            vectors.set(vectors.get() + 1);
             return Ok(vector.clone());
         }
-        elevations += 1;
-        if std::mem::take(&mut fail) {
+        elevations.set(elevations.get() + 1);
+        if fail.take() {
             return Err(TileError::Fetch("unavailable".into()));
         }
         Ok(png.clone())
     };
     assert!(matches!(
-        run(source.fetch_with(first, &mut fetch)),
+        run(source.fetch_with(first, &fetch)),
         Err(TileError::Fetch(_))
     ));
-    let a = run(source.fetch_with(first, &mut fetch)).unwrap();
-    run(source.fetch_with(second, &mut fetch)).unwrap();
-    let again = run(source.fetch_with(first, &mut fetch)).unwrap();
+    let a = run(source.fetch_with(first, &fetch)).unwrap();
+    run(source.fetch_with(second, &fetch)).unwrap();
+    let again = run(source.fetch_with(first, &fetch)).unwrap();
     assert!(!Rc::ptr_eq(&a, &again));
-    assert_eq!(vectors, 4);
-    assert_eq!(elevations, 13);
+    assert_eq!(vectors.get(), 4);
+    assert_eq!(elevations.get(), 13);
 }
 
 #[test]

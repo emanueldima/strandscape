@@ -11,6 +11,7 @@ mod tests;
 use {
     cache::Cache,
     elevation::Grid,
+    futures_util::future::join_all,
     serde::Deserialize,
     std::{
         collections::{BTreeSet, HashMap},
@@ -163,7 +164,7 @@ impl TileSource {
     async fn fetch_with(
         &mut self,
         info: TileInfo,
-        mut fetch: impl AsyncFnMut(&str) -> Result<Vec<u8>, TileError>,
+        fetch: impl AsyncFn(&str) -> Result<Vec<u8>, TileError>,
     ) -> Result<Rc<TileData>, TileError> {
         if info.zoom > MAX_ELEVATION_ZOOM
             || info.x >= 1_u32 << info.zoom
@@ -205,14 +206,29 @@ impl TileSource {
             .iter()
             .filter_map(|&info| self.elevations.get(&info).map(|grid| (info, grid)))
             .collect();
-        for info in required {
-            if grids.contains_key(&info) {
-                continue;
-            }
+        // Download missing grids together; waiting for each in turn dominates loading time.
+        let missing = required
+            .into_iter()
+            .filter(|info| !grids.contains_key(info));
+        let downloads = join_all(missing.map(async |info| {
             let bytes = fetch(&tile_url(&self.config.elevation_url, info)).await?;
-            let grid = Rc::new(Grid::decode(&bytes)?);
-            self.elevations.insert(info, Rc::clone(&grid));
-            grids.insert(info, grid);
+            Ok((info, Rc::new(Grid::decode(&bytes)?)))
+        }))
+        .await;
+
+        // Cache every success before reporting a failure, so a retry fetches only the rest.
+        let mut failure = None;
+        for download in downloads {
+            match download {
+                Ok((info, grid)) => {
+                    self.elevations.insert(info, Rc::clone(&grid));
+                    grids.insert(info, grid);
+                }
+                Err(error) => failure = Some(error),
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
         }
         let tile = Rc::new(build_tile(info, layers, &grids)?);
         self.tiles.insert(info, Rc::clone(&tile));

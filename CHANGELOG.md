@@ -2,6 +2,9 @@
 
 ## 2026-12-02
 
+- Request: load tiles in parallel (step 1, elevation within a tile).
+- `TileSource::fetch_with` downloads a tile's missing elevation grids together through `join_all`, instead of one after another; `fetch` is now an `AsyncFn`. Grids that arrive stay cached when another fails. Added `futures-util`, already in the lockfile, and a failing-then-passing concurrency test.
+
 - Request: zoom past level 2, choosing tile levels from the camera and freeing unused tiles.
 - `select_tiles` now returns mixed zooms, finer near the camera, within a tile budget. `TileStore::plan` covers them with ready tiles and lists what to load; areas sharpen one by one instead of waiting for the whole view, replacing the 2026-12-01 rule. `TileStore::evict` and `Renderer::retain_meshes` free the least recently used tiles. The camera reaches level 10 (`MIN_DISTANCE` 0.02) and computes rays without inverting the projection. The worker meshes only the water layer. Water offsets scale with tile size. Added selection, planning, preview, and eviction tests.
 

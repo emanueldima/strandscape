@@ -11,6 +11,7 @@ crate-type = ["cdylib", "rlib"]
 bytemuck = { version = "1.25", features = ["derive"] }
 cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash", "shape-run-cache", "wasm-web"] }
 earcutr = "0.5"
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 glam = { version = "0.30", features = ["bytemuck"] }
 geo-types = "0.7"
 i_overlay = { version = "9", default-features = false }
