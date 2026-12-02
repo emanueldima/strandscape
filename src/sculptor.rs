@@ -12,7 +12,7 @@ use {
         tile_selection::MapFrame,
         tiles::TileInfo,
     },
-    glam::{Quat, Vec2, Vec3},
+    glam::{Quat, Vec2, Vec3, Vec3Swizzles},
     std::{
         collections::{BTreeMap, HashMap},
         rc::Rc,
@@ -35,6 +35,13 @@ pub(crate) struct TileMeshes {
     peak: f32,
 }
 
+// Stands in for a tile that is not ready, using a piece cut from a coarser one.
+pub(crate) struct Gap {
+    pub(crate) area: TileInfo,
+    pub(crate) source: TileData,
+    meshes: TileMeshes,
+}
+
 pub(crate) struct Timeline {
     pub(crate) top: f32,
     pub(crate) offset: f32,
@@ -52,6 +59,7 @@ pub(crate) struct Config<'a> {
     pub(crate) viewport: Vec2,
     pub(crate) timeline_offset: f32,
     pub(crate) debug: Debug,
+    pub(crate) gaps: &'a [Gap],
     // Undrawn tiles supplying ground heights outside the drawn ones.
     pub(crate) fallback: &'a [TileData],
 }
@@ -117,13 +125,13 @@ pub(crate) fn build(
             items.extend(prepared.meshes.iter().cloned().map(Item::Mesh));
             outlines.push((tile.id, prepared.peak));
         }
+        for gap in config.gaps {
+            items.extend(gap.meshes.meshes.iter().cloned().map(Item::Mesh));
+            outlines.push((gap.area, gap.meshes.peak));
+        }
 
         for marker in &composition.places {
-            let elevation = map
-                .iter()
-                .chain(config.fallback)
-                .find_map(|tile| tile.terrain.height([marker.longitude, marker.latitude]))
-                .ok_or(BuildError::MissingGround)?;
+            let elevation = ground_height(map, config, [marker.longitude, marker.latitude])?;
             let point = projection.project(marker.latitude, marker.longitude)
                 + Vec3::Y * (elevation as f32 * elevation_scale);
             let color = if marker.emphasis == Emphasis::Selected {
@@ -189,11 +197,7 @@ pub(crate) fn build(
             // Keep unknown events on the HUD while joining the surrounding located dots.
             continue;
         };
-        let elevation = map
-            .iter()
-            .chain(config.fallback)
-            .find_map(|tile| tile.terrain.height([place.longitude, place.latitude]))
-            .ok_or(BuildError::MissingGround)?;
+        let elevation = ground_height(map, config, [place.longitude, place.latitude])?;
         let ground = projection.project(place.latitude, place.longitude)
             + Vec3::Y * (elevation as f32 * projection.elevation_scale());
         // Keep event positions in world units; rendering sizes dots and tubes in pixels.
@@ -521,6 +525,37 @@ impl TileMeshes {
     }
 }
 
+impl Gap {
+    pub(crate) fn build(
+        cache: &mut MeshCache,
+        area: TileInfo,
+        source: &TileData,
+        settings: &config::Config,
+    ) -> Self {
+        let [west, south, east, north] = area.bounds();
+        let projection = Projection::world(settings);
+        let corners = [(north, west), (south, east)]
+            .map(|(latitude, longitude)| projection.project(latitude, longitude).xz());
+        let meshes: Vec<_> = cache
+            .entry(source.id)
+            .or_insert_with(|| TileMeshes::build(source, settings))
+            .meshes
+            .iter()
+            .map(|mesh| Rc::new(mesh.crop(corners)))
+            .filter(|mesh| !mesh.triangles.is_empty())
+            .collect();
+        let peak = meshes
+            .iter()
+            .flat_map(|mesh| mesh.triangles.iter().flatten())
+            .fold(0.0, |peak: f32, vertex| peak.max(vertex.position.y));
+        Self {
+            area,
+            source: source.clone(),
+            meshes: TileMeshes { meshes, peak },
+        }
+    }
+}
+
 struct Projection {
     scale: f64,
 }
@@ -551,6 +586,24 @@ impl Projection {
         let [west, _, east, _] = id.bounds();
         ((east - west) * self.scale) as f32 * WATER_OFFSET_RATIO
     }
+}
+
+// Sample the drawn surface at a longitude/latitude, or undrawn tiles elsewhere.
+fn ground_height(
+    map: &[TileData],
+    config: &Config<'_>,
+    point: [f64; 2],
+) -> Result<f64, BuildError> {
+    // Only the cut piece of a gap's source is drawn.
+    let gaps = config.gaps.iter().filter(|gap| {
+        let [west, south, east, north] = gap.area.bounds();
+        (west..=east).contains(&point[0]) && (south..=north).contains(&point[1])
+    });
+    map.iter()
+        .chain(gaps.map(|gap| &gap.source))
+        .chain(config.fallback)
+        .find_map(|tile| tile.terrain.height(point))
+        .ok_or(BuildError::MissingGround)
 }
 
 // Outline a tile and print its ID inside the northwest corner, e.g. "2/1/1".
@@ -763,6 +816,7 @@ mod tests {
                     viewport: Vec2::new(800.0, 600.0),
                     timeline_offset: 0.0,
                     debug,
+                    gaps: &[],
                     fallback: &[],
                 },
             )
@@ -845,6 +899,7 @@ mod tests {
                         viewport: Vec2::new(800.0, 600.0),
                         timeline_offset: 0.0,
                         debug: Debug::Hidden,
+                        gaps: &[],
                         fallback: &[],
                     },
                 )
@@ -942,6 +997,7 @@ mod tests {
                 viewport,
                 timeline_offset: 0.0,
                 debug: Debug::Hidden,
+                gaps: &[],
                 fallback: &[],
             },
         )
@@ -1089,6 +1145,7 @@ mod tests {
                 viewport: Vec2::new(800.0, 500.0),
                 timeline_offset: 0.0,
                 debug: Debug::Hidden,
+                gaps: &[],
                 fallback: &[],
             },
         )
@@ -1170,6 +1227,7 @@ mod tests {
                 viewport: Vec2::new(800.0, 500.0),
                 timeline_offset: 0.0,
                 debug: Debug::Hidden,
+                gaps: &[],
                 fallback: &[],
             },
         )
@@ -1199,6 +1257,7 @@ mod tests {
                     viewport: Vec2::new(800.0, 500.0),
                     timeline_offset: 0.0,
                     debug: Debug::Hidden,
+                    gaps: &[],
                     fallback: &[],
                 }
             ),
@@ -1232,6 +1291,7 @@ mod tests {
                 viewport: Vec2::new(800.0, 500.0),
                 timeline_offset: 0.0,
                 debug: Debug::Hidden,
+                gaps: &[],
                 fallback: &[],
             },
         )

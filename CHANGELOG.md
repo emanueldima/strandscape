@@ -2,6 +2,9 @@
 
 ## 2026-12-02
 
+- Request: stop the map from dropping to level 1 or 2 for a second when panning or zooming out.
+- One missing tile made `cover` replace every ready tile around it with a coarse ancestor. `TileStore::plan` now keeps ready tiles, reuses finer ones when zooming out, and returns the remaining `gaps`, replacing the rule that areas sharpen only once complete. `sculptor::Gap` fills each with a piece cut from a ready coarser tile by the new `scene::Mesh::crop`; place and event heights follow the piece. Added `TileInfo::within` and planning and crop tests.
+
 - Request: load tiles in parallel (step 2, several tiles at once).
 - `web/app.js` starts `TILE_WORKERS` (3) workers and gives every idle one a tile after each draw. `WebApp.create` and `App::create` take a list of workers. `TileStore` holds the idle `TileLoader`s and the tiles being loaded; `TileStore::next` picks the most urgent tile not requested yet. The four world tiles also load in parallel. Uncached jumps from the world view to level 9 finish about 3 times sooner; the workers' combined memory grows from about 400 MB to 900 MB. Added a request-once test.
 

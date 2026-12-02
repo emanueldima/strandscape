@@ -127,6 +127,11 @@ impl TileInfo {
         }
     }
 
+    // Whether `other` is this tile or covers it at a coarser zoom.
+    pub(crate) fn within(self, other: Self) -> bool {
+        self.zoom >= other.zoom && self.ancestor(other.zoom) == other
+    }
+
     // Northwest, northeast, southwest, southeast.
     pub(crate) fn children(self) -> [Self; 4] {
         [0, 1, 2, 3].map(|index| Self {

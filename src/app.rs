@@ -29,6 +29,7 @@ pub(crate) struct App {
     settings: config::Config,
     dataset: Dataset,
     geography: Vec<geography::TileData>,
+    gaps: Vec<sculptor::Gap>,
     // Always loaded, for coarse coverage and off-screen ground heights.
     world: Vec<geography::TileData>,
     tiles: Rc<RefCell<TileStore>>,
@@ -131,6 +132,7 @@ impl App {
                 viewport: size,
                 timeline_offset: 0.0,
                 debug: Debug::Shown,
+                gaps: &[],
                 fallback: &[],
             },
         )?;
@@ -160,6 +162,7 @@ impl App {
                 })),
                 world: geography.clone(),
                 geography,
+                gaps: Vec::new(),
                 mesh_cache,
                 needed: Vec::new(),
                 output,
@@ -175,6 +178,8 @@ impl App {
 
     pub(crate) fn set_theme(&mut self, preference: &str) -> Result<String, AppError> {
         self.settings = config::load(preference.parse().map_err(config::ConfigError::from)?)?;
+        // The next draw cuts the gaps again in the new colors.
+        self.gaps.clear();
         self.mesh_cache.clear();
         self.renderer.clear_meshes();
         self.rebuild(self.output.timeline.offset)?;
@@ -198,35 +203,64 @@ impl App {
 
     pub(crate) fn draw(&mut self) -> Result<bool, AppError> {
         let wanted = self.select_tiles()?;
-        let Plan { active, needed } = self.tiles.borrow().plan(&wanted, |id| {
-            // World tiles stay loaded; sculptor builds their meshes on demand.
-            id.zoom == WORLD_ZOOM || self.mesh_cache.contains_key(&id)
-        });
-        if !self
-            .geography
+        // World tiles stay loaded; sculptor builds their meshes on demand.
+        let finer = self.mesh_cache.keys().filter(|id| id.zoom > WORLD_ZOOM);
+        let ready: Vec<_> = self
+            .world
             .iter()
-            .map(|t| t.id)
-            .eq(active.iter().copied())
-        {
+            .map(|tile| tile.id)
+            .chain(finer.copied())
+            .collect();
+        let Plan {
+            active,
+            gaps,
+            needed,
+        } = self.tiles.borrow().plan(&wanted, &ready);
+        let drawn = self.geography.iter().map(|tile| tile.id);
+        let drawn_gaps = self.gaps.iter().map(|gap| (gap.area, gap.source.id));
+        let changed = !drawn.eq(active.iter().copied()) || !drawn_gaps.eq(gaps.iter().copied());
+        if changed {
             let geography = active
                 .iter()
                 .map(|id| self.tiles.borrow().loaded[id].data.clone())
                 .collect();
             let previous = std::mem::replace(&mut self.geography, geography);
+            // Reuse the pieces that are still needed.
+            let mut previous_gaps = std::mem::take(&mut self.gaps);
+            for &(area, source) in &gaps {
+                let same = |gap: &sculptor::Gap| gap.area == area && gap.source.id == source;
+                self.gaps.push(match previous_gaps.iter().position(same) {
+                    Some(index) => previous_gaps.swap_remove(index),
+                    None => sculptor::Gap::build(
+                        &mut self.mesh_cache,
+                        area,
+                        &self.tiles.borrow().loaded[&source].data,
+                        &self.settings,
+                    ),
+                });
+            }
             if let Err(error) = self.rebuild(self.output.timeline.offset) {
+                // The next draw cuts the gaps again.
                 self.geography = previous;
+                self.gaps.clear();
                 return Err(error);
             }
         }
         self.triangles = self.renderer.draw(&mut self.output.scene)?;
 
         // Free tiles unused for longest, with their meshes and GPU buffers.
-        let keep: Vec<_> = active.iter().chain(&needed).copied().collect();
+        let sources = gaps.iter().map(|(_, source)| source);
+        let keep: Vec<_> = active
+            .iter()
+            .chain(sources)
+            .chain(&needed)
+            .copied()
+            .collect();
         let evicted = self.tiles.borrow_mut().evict(&keep);
         for id in &evicted {
             self.mesh_cache.remove(id);
         }
-        if !evicted.is_empty() {
+        if changed || !evicted.is_empty() {
             self.renderer.retain_meshes();
         }
 
@@ -247,11 +281,15 @@ impl App {
         Ok(true)
     }
 
+    // Name the drawn tiles and gaps, e.g. "9/266/180" and "9/267/180 from 1/1/0".
     pub(crate) fn active_tiles(&self) -> Vec<String> {
-        self.geography
+        let name = |id: TileInfo| format!("{}/{}/{}", id.zoom, id.x, id.y);
+        let tiles = self.geography.iter().map(|tile| name(tile.id));
+        let gaps = self
+            .gaps
             .iter()
-            .map(|tile| format!("{}/{}/{}", tile.id.zoom, tile.id.x, tile.id.y))
-            .collect()
+            .map(|gap| format!("{} from {}", name(gap.area), name(gap.source.id)));
+        tiles.chain(gaps).collect()
     }
 
     // Start loading the most urgent tile, or return None without one or without an idle loader.
@@ -395,6 +433,7 @@ impl App {
             &SceneConfig {
                 settings: &self.settings,
                 geography: &self.geography,
+                gaps: &self.gaps,
                 font: FONT,
                 viewport: self.viewport,
                 timeline_offset,
@@ -412,9 +451,19 @@ impl App {
 }
 
 impl TileStore {
-    // Cover the wanted tiles with ready ones, sharpening each area once it is complete.
-    fn plan(&self, wanted: &[TileInfo], ready: impl Fn(TileInfo) -> bool) -> Plan {
-        let mut active = Vec::new();
+    // Cover the wanted tiles with ready ones, which include all world tiles.
+    fn plan(&self, wanted: &[TileInfo], ready: &[TileInfo]) -> Plan {
+        // Ignore ready tiles elsewhere, and ones too fine to fill a wanted tile cheaply.
+        let useful: Vec<_> = ready
+            .iter()
+            .copied()
+            .filter(|id| {
+                wanted.iter().any(|other| {
+                    other.within(*id) || (id.within(*other) && id.zoom <= other.zoom + FINER_LEVELS)
+                })
+            })
+            .collect();
+        let mut pieces = Vec::new();
         for y in 0..1 << WORLD_ZOOM {
             for x in 0..1 << WORLD_ZOOM {
                 let root = TileInfo {
@@ -422,16 +471,22 @@ impl TileStore {
                     x,
                     y,
                 };
-                active.extend(cover(root, wanted, &ready).into_iter().flatten());
+                pieces.extend(cover(root, wanted, &useful, root));
             }
         }
+        let (active, gaps): (Vec<_>, Vec<_>) = pieces
+            .into_iter()
+            .partition(|(area, source)| area == source);
+        let active = active.into_iter().map(|(area, _)| area).collect();
 
         // After a long jump, load a few coarse tiles first as a quick preview.
         let mut needed = Vec::new();
         for id in wanted {
             let zoom = id.zoom.saturating_sub(PREVIEW_LEVELS).max(WORLD_ZOOM);
             let preview = id.ancestor(zoom);
-            if !needed.contains(&preview) && !(zoom..=id.zoom).any(|z| ready(id.ancestor(z))) {
+            if !needed.contains(&preview)
+                && !(zoom..=id.zoom).any(|z| ready.contains(&id.ancestor(z)))
+            {
                 needed.push(preview);
             }
         }
@@ -440,7 +495,11 @@ impl TileStore {
                 needed.push(*id);
             }
         }
-        Plan { active, needed }
+        Plan {
+            active,
+            gaps,
+            needed,
+        }
     }
 
     // Find the most urgent tile not requested yet.
@@ -476,40 +535,41 @@ impl TileStore {
 struct Plan {
     // Ready, non-overlapping tiles to draw now.
     active: Vec<TileInfo>,
+    // Areas between them, each with the ready coarser tile to cut a piece from.
+    gaps: Vec<(TileInfo, TileInfo)>,
     // Tiles to load and prepare, most urgent first.
     needed: Vec<TileInfo>,
 }
 
-// Cover the wanted tiles inside `tile`, or return None until enough of them are ready.
-// Example: 3/4/2 gives way to its children once every wanted one is ready.
+// Cover the wanted parts of `tile` with (area, source) pieces, where `coarser` fills gaps.
+// Example: with 2/2/1 and 3/4/2 ready but not 3/5/2, draw 3/4/2 and cut 3/5/2 from 2/2/1.
 fn cover(
     tile: TileInfo,
     wanted: &[TileInfo],
-    ready: &impl Fn(TileInfo) -> bool,
-) -> Option<Vec<TileInfo>> {
-    if !wanted
-        .iter()
-        .any(|id| id.zoom >= tile.zoom && id.ancestor(tile.zoom) == tile)
-    {
-        return Some(Vec::new());
+    ready: &[TileInfo],
+    coarser: TileInfo,
+) -> Vec<(TileInfo, TileInfo)> {
+    let complete = wanted.iter().any(|id| tile.within(*id));
+    if !complete && !wanted.iter().any(|id| id.within(tile)) {
+        return Vec::new();
     }
-    if !wanted.contains(&tile) {
-        let children: Option<Vec<_>> = tile
-            .children()
-            .into_iter()
-            .map(|child| cover(child, wanted, ready))
-            .collect();
-        if let Some(children) = children {
-            return Some(children.concat());
-        }
+    let source = if ready.contains(&tile) { tile } else { coarser };
+    // Stop at a sharp enough tile, or when nothing finer can replace any part of this one.
+    if complete && source == tile || !ready.iter().any(|id| *id != tile && id.within(tile)) {
+        return vec![(tile, source)];
     }
-    ready(tile).then(|| vec![tile])
+    tile.children()
+        .into_iter()
+        .flat_map(|child| cover(child, wanted, ready, source))
+        .collect()
 }
 
 const WORLD_ZOOM: u8 = 1;
 // Place coordinates are accurate to about 1 km; finer tiles would add nothing.
 const MAX_ZOOM: u8 = 10;
 const PREVIEW_LEVELS: u8 = 2;
+// Draw ready tiles in place of a missing one up to this many levels coarser.
+const FINER_LEVELS: u8 = 3;
 // Split tiles wider than this on screen, in CSS pixels.
 const MAX_TILE_PX: f32 = 768.0;
 const MAX_VISIBLE_TILES: usize = 20;
@@ -520,6 +580,7 @@ const FONT: FontId = FontId(0);
 struct SceneConfig<'a> {
     settings: &'a config::Config,
     geography: &'a [geography::TileData],
+    gaps: &'a [sculptor::Gap],
     font: FontId,
     viewport: Vec2,
     timeline_offset: f32,
@@ -543,6 +604,7 @@ fn build_scene(
             viewport: config.viewport,
             timeline_offset: config.timeline_offset,
             debug: config.debug,
+            gaps: config.gaps,
             fallback: config.fallback,
         },
     )?)
@@ -559,47 +621,76 @@ mod tests {
     };
 
     #[test]
-    fn sharpens_completed_areas() {
+    fn fills_gaps_around_ready_tiles() {
         let store = store();
         let tile = |zoom, x, y| TileInfo { zoom, x, y };
         let root = tile(1, 1, 0);
 
         // With nothing ready, the world tile covers its wanted descendants.
         let wanted = [tile(3, 4, 2), tile(3, 5, 2), tile(3, 6, 2)];
-        let world = |id: TileInfo| id.zoom == WORLD_ZOOM;
-        let plan = store.plan(&wanted, world);
+        let plan = store.plan(&wanted, &[root]);
         assert_eq!(plan.active, [root]);
+        assert!(plan.gaps.is_empty());
         assert_eq!(plan.needed, wanted);
 
-        // Coarse and fine areas must not overlap, so a partial set changes nothing.
-        let ready = |id| world(id) || id == wanted[0] || id == wanted[1];
-        assert_eq!(store.plan(&wanted, ready).active, [root]);
-        // The missing tile's ready parent completes the set.
-        let ready = |id| ready(id) || id == tile(2, 3, 1);
-        assert_eq!(
-            store.plan(&wanted, ready).active,
-            [wanted[0], wanted[1], tile(2, 3, 1)]
-        );
-        let ready = |id| world(id) || wanted.contains(&id);
-        assert_eq!(store.plan(&wanted, ready).active, wanted);
+        // Ready tiles stay while a piece of the world tile stands in for the missing one.
+        let plan = store.plan(&wanted, &[root, wanted[0], wanted[1]]);
+        assert_eq!(plan.active, wanted[..2]);
+        assert_eq!(plan.gaps, [(tile(2, 3, 1), root)]);
+        // A closer ready tile is a better stand-in, whole or cut.
+        let parents = [tile(2, 2, 1), tile(2, 3, 1)];
+        let plan = store.plan(&wanted, &[root, wanted[0], parents[0], parents[1]]);
+        assert_eq!(plan.active, [wanted[0], parents[1]]);
+        assert_eq!(plan.gaps, [(wanted[1], parents[0])]);
+
+        let plan = store.plan(&wanted, &[&[root], &wanted[..]].concat());
+        assert_eq!(plan.active, wanted);
+        assert!(plan.gaps.is_empty());
 
         // Nothing is drawn outside the view.
-        assert!(store.plan(&[], ready).active.is_empty());
+        let plan = store.plan(&[], &[root]);
+        assert!(plan.active.is_empty() && plan.gaps.is_empty());
+    }
+
+    #[test]
+    fn keeps_tiles_when_zooming_out() {
+        let store = store();
+        let tile = |zoom, x, y| TileInfo { zoom, x, y };
+        let root = tile(1, 1, 0);
+
+        // A missing tile reuses its ready child; the world tile fills the other quarters.
+        let wanted = [tile(8, 133, 90)];
+        let [child, others @ ..] = wanted[0].children();
+        let plan = store.plan(&wanted, &[root, child]);
+        assert_eq!(plan.active, [child]);
+        assert_eq!(plan.gaps, others.map(|id| (id, root)));
+        assert_eq!(plan.needed, [tile(6, 33, 22), wanted[0]]);
+
+        // Once ready, the wanted tile replaces finer ones.
+        let plan = store.plan(&wanted, &[root, child, wanted[0]]);
+        assert_eq!(plan.active, wanted);
+        assert!(plan.gaps.is_empty());
+
+        // Far finer tiles would split the area into too many pieces.
+        let speck = tile(wanted[0].zoom + FINER_LEVELS + 1, 133 << 4, 90 << 4);
+        let plan = store.plan(&wanted, &[root, speck]);
+        assert_eq!(plan.active, [root]);
     }
 
     #[test]
     fn previews_long_jumps() {
         let store = store();
         let tile = |zoom, x, y| TileInfo { zoom, x, y };
+        let root = tile(1, 1, 0);
         let wanted = [tile(8, 133, 90), tile(8, 134, 90)];
         let preview = tile(6, 33, 22);
-        let world = |id: TileInfo| id.zoom == WORLD_ZOOM;
-        let plan = store.plan(&wanted, world);
+        let plan = store.plan(&wanted, &[root]);
         assert_eq!(plan.needed, [preview, wanted[0], wanted[1]]);
 
         // A ready preview is drawn and no longer requested.
-        let plan = store.plan(&wanted, |id| world(id) || id == preview);
+        let plan = store.plan(&wanted, &[root, preview]);
         assert_eq!(plan.active, [preview]);
+        assert!(plan.gaps.is_empty());
         assert_eq!(plan.needed, wanted);
     }
 
@@ -673,6 +764,7 @@ mod tests {
                     viewport: Vec2::new(800.0, 600.0),
                     timeline_offset: 0.0,
                     debug: Debug::Hidden,
+                    gaps: &[],
                     fallback: &[],
                 },
             )
@@ -708,6 +800,7 @@ mod tests {
                     viewport: Vec2::new(800.0, 600.0),
                     timeline_offset: 0.0,
                     debug: Debug::Hidden,
+                    gaps: &[],
                     fallback: &[],
                 },
             )
@@ -755,6 +848,7 @@ mod tests {
                 viewport: Vec2::new(1280.0, 800.0),
                 timeline_offset: 0.0,
                 debug: Debug::Hidden,
+                gaps: &[],
                 fallback: &[],
             },
         )
@@ -814,6 +908,7 @@ mod tests {
                 viewport: Vec2::new(800.0, 500.0),
                 timeline_offset: 0.0,
                 debug: Debug::Hidden,
+                gaps: &[],
                 fallback: &[],
             },
         )
@@ -873,6 +968,7 @@ mod tests {
                     viewport: Vec2::new(800.0, 500.0),
                     timeline_offset: 50.0,
                     debug: Debug::Hidden,
+                    gaps: &[],
                     fallback: &[],
                 },
             )
@@ -936,6 +1032,7 @@ mod tests {
                 viewport: Vec2::new(800.0, 500.0),
                 timeline_offset: 0.0,
                 debug: Debug::Hidden,
+                gaps: &[],
                 fallback: &[],
             },
         )
@@ -977,6 +1074,7 @@ mod tests {
                     viewport,
                     timeline_offset: 0.0,
                     debug: Debug::Hidden,
+                    gaps: &[],
                     fallback: &[],
                 },
             )
@@ -1024,6 +1122,7 @@ mod tests {
                 viewport: Vec2::new(800.0, 500.0),
                 timeline_offset: 0.0,
                 debug: Debug::Hidden,
+                gaps: &[],
                 fallback: &[],
             },
         )
@@ -1103,6 +1202,7 @@ mod tests {
                 viewport,
                 timeline_offset: 0.0,
                 debug: Debug::Hidden,
+                gaps: &[],
                 fallback: &[],
             },
         )
@@ -1184,6 +1284,7 @@ mod tests {
                     viewport: Vec2::new(320.0, 500.0),
                     timeline_offset: offset,
                     debug: Debug::Hidden,
+                    gaps: &[],
                     fallback: &[],
                 },
             )
@@ -1252,6 +1353,7 @@ mod tests {
                     viewport,
                     timeline_offset: 0.0,
                     debug: Debug::Hidden,
+                    gaps: &[],
                     fallback: &[],
                 },
             )
@@ -1448,6 +1550,7 @@ mod tests {
                 viewport,
                 timeline_offset: 0.0,
                 debug: Debug::Hidden,
+                gaps: &[],
                 fallback: &[],
             };
             let first =

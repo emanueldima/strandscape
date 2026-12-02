@@ -192,10 +192,11 @@ the app keeps only `water`.
 
 On each draw, the app asks `tile_selection` for the tiles that would show the view at full
 detail: zooms 1–10, split when wider than 768 CSS pixels, 20 tiles at most. `TileStore::plan`
-covers them with ready tiles. A coarse tile gives way to its children once all wanted ones
-are ready, so areas sharpen one by one and tiles never overlap. After a jump of several
-levels, tiles two levels coarser load first as a preview. Tiles load one at a time, nearest
-first, and each draw stages at most one tile's meshes and GPU buffers. Beyond 36 loaded
+covers them with ready tiles. Where one is missing, it keeps ready tiles up to three levels
+finer and fills the remaining gaps with pieces cut from the nearest ready coarser tile
+(`sculptor::Gap`, `scene::Mesh::crop`). Tiles therefore never overlap, and a missing tile
+never blurs its neighbors. After a jump of several levels, tiles two levels coarser load
+first as a preview. Three workers load tiles, nearest first, and each draw stages at most one tile's meshes and GPU buffers. Beyond 36 loaded
 tiles, the least recently used are freed with their meshes and buffers. Changing theme
 invalidates the colored meshes and their buffers.
 
@@ -223,7 +224,7 @@ Longitude distances also use the origin latitude's cosine, clamped to 0.01 to
 match `sculptor`. Supply the same mapping used to build scene geometry.
 `elevation_range_m` must bound all ground heights, including negative elevations;
 the app uses Earth's full range, since tiles are selected before their heights are known.
-The app logs its active tile IDs to the browser debug console when they change.
+The app logs its active tile IDs, and the source of each gap piece, to the browser debug console when they change.
 
 Selection starts from the world tile and rejects height envelopes outside the
 camera frustum, using WebGPU's zero-to-one depth range. It repeatedly splits the tile

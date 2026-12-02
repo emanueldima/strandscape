@@ -3,7 +3,7 @@ use {
         camera::{Camera, Ray},
         text::{TextLayout, TextSpec},
     },
-    glam::{BVec3, Mat2, Mat4, Quat, Vec2, Vec3, Vec4},
+    glam::{BVec3, Mat2, Mat4, Quat, Vec2, Vec3, Vec3Swizzles, Vec4},
 };
 
 pub(crate) struct Scene {
@@ -212,6 +212,17 @@ impl Scene {
     }
 }
 
+impl MeshVertex {
+    fn mix(&self, other: &Self, share: f32) -> Self {
+        Self {
+            position: self.position.lerp(other.position, share),
+            color: std::array::from_fn(|channel| {
+                self.color[channel] + (other.color[channel] - self.color[channel]) * share
+            }),
+        }
+    }
+}
+
 impl Mesh {
     pub(crate) fn new(triangles: Vec<[MeshVertex; 3]>) -> Self {
         let bounds = triangles.iter().flatten().fold(
@@ -219,6 +230,50 @@ impl Mesh {
             |[min, max], vertex| [min.min(vertex.position), max.max(vertex.position)],
         );
         Self { triangles, bounds }
+    }
+
+    // Cut out the part between two ground (x, z) corners, interpolating along the cut.
+    pub(crate) fn crop(&self, [min, max]: [Vec2; 2]) -> Self {
+        let mut triangles = Vec::new();
+        for triangle in &self.triangles {
+            let [a, b, c] = triangle.map(|vertex| vertex.position.xz());
+            let low = a.min(b).min(c);
+            let high = a.max(b).max(c);
+            if low.cmpge(max).any() || high.cmple(min).any() {
+                continue;
+            }
+            if low.cmpge(min).all() && high.cmple(max).all() {
+                triangles.push(*triangle);
+                continue;
+            }
+
+            // Cut along one side at a time, keeping the inner part as a convex polygon.
+            let mut polygon = triangle.to_vec();
+            for (normal, limit) in [
+                (Vec2::X, min.x),
+                (Vec2::NEG_X, -max.x),
+                (Vec2::Y, min.y),
+                (Vec2::NEG_Y, -max.y),
+            ] {
+                let inside = |vertex: &MeshVertex| normal.dot(vertex.position.xz()) - limit;
+                let mut kept = Vec::with_capacity(polygon.len() + 1);
+                for (index, start) in polygon.iter().enumerate() {
+                    let end = &polygon[(index + 1) % polygon.len()];
+                    let [from, to] = [inside(start), inside(end)];
+                    if from >= 0.0 {
+                        kept.push(*start);
+                    }
+                    if (from < 0.0) != (to < 0.0) {
+                        kept.push(start.mix(end, from / (from - to)));
+                    }
+                }
+                polygon = kept;
+            }
+            for index in 2..polygon.len() {
+                triangles.push([polygon[0], polygon[index - 1], polygon[index]]);
+            }
+        }
+        Self::new(triangles)
     }
 
     // Report whether the bounding box may be on screen; boxes near a corner can pass unseen.
@@ -520,6 +575,49 @@ mod tests {
         scene.camera.zoom(-100_000.0);
         assert!(project(&scene).abs_diff_eq(before, 0.001));
         assert!(scene.pick(before, viewport, |_| true).is_some());
+    }
+
+    #[test]
+    fn crops_to_bounds() {
+        // Height and red both equal x, over a square from 0 to 4.
+        let vertex = |x: f32, z: f32| MeshVertex {
+            position: Vec3::new(x, x, z),
+            color: [x, 0.0, 0.0, 1.0],
+        };
+        let [a, b, c, d] = [
+            vertex(0.0, 0.0),
+            vertex(4.0, 0.0),
+            vertex(4.0, 4.0),
+            vertex(0.0, 4.0),
+        ];
+        let mesh = Mesh::new(vec![[a, b, c], [a, c, d]]);
+        let area = |mesh: &Mesh| -> f32 {
+            mesh.triangles
+                .iter()
+                .map(|triangle| {
+                    let [a, b, c] = triangle.map(|vertex| vertex.position.xz());
+                    (b - a).perp_dot(c - a).abs() * 0.5
+                })
+                .sum()
+        };
+        let [min, max] = [Vec2::new(1.0, 0.5), Vec2::new(3.0, 2.0)];
+        let crop = mesh.crop([min, max]);
+        assert!((area(&crop) - 3.0).abs() < 1e-5);
+        for vertex in crop.triangles.iter().flatten() {
+            let point = vertex.position.xz();
+            assert!(point.cmpge(min).all() && point.cmple(max).all());
+            assert!((vertex.position.y - vertex.position.x).abs() < 1e-5);
+            assert!((vertex.color[0] - vertex.position.x).abs() < 1e-5);
+        }
+
+        // Bounds around the mesh change nothing; bounds beside it leave nothing.
+        let whole = mesh.crop([Vec2::splat(-1.0), Vec2::splat(5.0)]);
+        assert_eq!(whole.triangles, mesh.triangles);
+        assert!(
+            mesh.crop([Vec2::splat(4.0), Vec2::splat(5.0)])
+                .triangles
+                .is_empty()
+        );
     }
 
     #[test]
