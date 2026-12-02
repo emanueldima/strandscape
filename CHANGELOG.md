@@ -2,6 +2,9 @@
 
 ## 2026-12-02
 
+- Request: load tiles in parallel (step 2, several tiles at once).
+- `web/app.js` starts `TILE_WORKERS` (3) workers and gives every idle one a tile after each draw. `WebApp.create` and `App::create` take a list of workers. `TileStore` holds the idle `TileLoader`s and the tiles being loaded; `TileStore::next` picks the most urgent tile not requested yet. The four world tiles also load in parallel. Uncached jumps from the world view to level 9 finish about 3 times sooner; the workers' combined memory grows from about 400 MB to 900 MB. Added a request-once test.
+
 - Request: load tiles in parallel (step 1, elevation within a tile).
 - `TileSource::fetch_with` downloads a tile's missing elevation grids together through `join_all`, instead of one after another; `fetch` is now an `AsyncFn`. Grids that arrive stay cached when another fails. Added `futures-util`, already in the lockfile, and a failing-then-passing concurrency test.
 

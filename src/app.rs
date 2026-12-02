@@ -22,6 +22,8 @@ use crate::{
     text::{FontConfig, FontSystem},
 };
 pub(crate) use crate::{render::Viewport, sculptor::Debug};
+#[cfg(target_arch = "wasm32")]
+use futures_util::future::try_join_all;
 
 pub(crate) struct App {
     settings: config::Config,
@@ -31,7 +33,8 @@ pub(crate) struct App {
     world: Vec<geography::TileData>,
     tiles: Rc<RefCell<TileStore>>,
     mesh_cache: sculptor::MeshCache,
-    next_tile: Option<TileInfo>,
+    // Tiles the last draw was missing, most urgent first.
+    needed: Vec<TileInfo>,
     output: sculptor::Output,
     renderer: Renderer,
     viewport: Vec2,
@@ -45,7 +48,8 @@ struct TileStore {
     // Counts draws, to find the least recently used tiles.
     frame: u64,
     #[cfg(target_arch = "wasm32")]
-    loader: Option<geography::TileLoader>,
+    idle_loaders: Vec<geography::TileLoader>,
+    loading: Vec<TileInfo>,
     failed: Vec<TileInfo>,
 }
 
@@ -79,7 +83,7 @@ impl App {
     #[cfg(target_arch = "wasm32")]
     pub(crate) async fn create(
         target: Target,
-        worker: web_sys::Worker,
+        workers: Vec<web_sys::Worker>,
         font_bytes: Vec<u8>,
         viewport: Viewport,
         preference: &str,
@@ -93,20 +97,25 @@ impl App {
 
         let dataset = Dataset::parse(include_bytes!("../data/einstein.json"))?;
         let composition = composer::build(&dataset, None)?;
-        let mut loader = geography::TileLoader::new(worker);
-        let mut geography = Vec::new();
+        let mut loaders: Vec<_> = workers
+            .into_iter()
+            .map(geography::TileLoader::new)
+            .collect();
+        let mut world = Vec::new();
         for y in 0..1 << WORLD_ZOOM {
             for x in 0..1 << WORLD_ZOOM {
-                geography.push(
-                    loader
-                        .load(TileInfo {
-                            zoom: WORLD_ZOOM,
-                            x,
-                            y,
-                        })
-                        .await?,
-                );
+                world.push(TileInfo {
+                    zoom: WORLD_ZOOM,
+                    x,
+                    y,
+                });
             }
+        }
+        // Each loader takes one tile at a time.
+        let mut geography = Vec::new();
+        for ids in world.chunks(loaders.len()) {
+            let loads = loaders.iter_mut().zip(ids).map(|(l, id)| l.load(*id));
+            geography.extend(try_join_all(loads).await?);
         }
         let size = (Vec2::new(viewport.width as f32, viewport.height as f32)
             / viewport.scale_factor as f32)
@@ -145,13 +154,14 @@ impl App {
                         .map(|data| (data.id, LoadedTile { data, used: 0 }))
                         .collect(),
                     frame: 0,
-                    loader: Some(loader),
+                    idle_loaders: loaders,
+                    loading: Vec::new(),
                     failed: Vec::new(),
                 })),
                 world: geography.clone(),
                 geography,
                 mesh_cache,
-                next_tile: None,
+                needed: Vec::new(),
                 output,
                 renderer,
                 viewport: size,
@@ -221,12 +231,10 @@ impl App {
         }
 
         let tiles = self.tiles.borrow();
-        self.next_tile = needed
-            .iter()
-            .copied()
-            .find(|id| !tiles.loaded.contains_key(id) && !tiles.failed.contains(id));
+        self.needed = needed;
         // Stage at most one loaded tile per frame while the current ones remain interactive.
-        let Some((id, tile)) = needed
+        let Some((id, tile)) = self
+            .needed
             .iter()
             .filter(|id| !self.mesh_cache.contains_key(id))
             .find_map(|id| tiles.loaded.get_key_value(id))
@@ -246,18 +254,23 @@ impl App {
             .collect()
     }
 
+    // Start loading the most urgent tile, or return None without one or without an idle loader.
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn fetch_next(
         &mut self,
     ) -> Option<impl Future<Output = Result<(), geography::TileError>> + 'static> {
-        let id = self.next_tile.take()?;
         let tiles = Rc::clone(&self.tiles);
-        let mut loader = tiles.borrow_mut().loader.take()?;
+        let mut store = tiles.borrow_mut();
+        let id = store.next(&self.needed)?;
+        let mut loader = store.idle_loaders.pop()?;
+        store.loading.push(id);
+        drop(store);
         // Own the loader across the await so camera events can keep borrowing App.
         Some(async move {
             let result = loader.load(id).await;
             let mut store = tiles.borrow_mut();
-            store.loader = Some(loader);
+            store.idle_loaders.push(loader);
+            store.loading.retain(|other| *other != id);
             match result {
                 Ok(data) => {
                     let used = store.frame;
@@ -430,6 +443,13 @@ impl TileStore {
         Plan { active, needed }
     }
 
+    // Find the most urgent tile not requested yet.
+    fn next(&self, needed: &[TileInfo]) -> Option<TileInfo> {
+        needed.iter().copied().find(|id| {
+            !self.loaded.contains_key(id) && !self.loading.contains(id) && !self.failed.contains(id)
+        })
+    }
+
     // Drop the least recently used tiles over the limit, sparing `keep` and the world tiles.
     fn evict(&mut self, keep: &[TileInfo]) -> Vec<TileInfo> {
         self.frame += 1;
@@ -581,6 +601,23 @@ mod tests {
         let plan = store.plan(&wanted, |id| world(id) || id == preview);
         assert_eq!(plan.active, [preview]);
         assert_eq!(plan.needed, wanted);
+    }
+
+    #[test]
+    fn requests_each_tile_once() {
+        let mut store = store();
+        let needed = [0, 1, 2, 3].map(|x| TileInfo { zoom: 9, x, y: 0 });
+        assert_eq!(store.next(&needed), Some(needed[0]));
+
+        // Skip tiles that other loaders are fetching, then loaded and failed ones.
+        store.loading.push(needed[0]);
+        assert_eq!(store.next(&needed), Some(needed[1]));
+        let data = geography::fixture(&[], &[]);
+        store.loaded.insert(needed[1], LoadedTile { data, used: 0 });
+        store.failed.push(needed[2]);
+        assert_eq!(store.next(&needed), Some(needed[3]));
+        store.loading.push(needed[3]);
+        assert_eq!(store.next(&needed), None);
     }
 
     #[test]
@@ -1502,7 +1539,8 @@ mod tests {
             loaded: BTreeMap::new(),
             frame: 0,
             #[cfg(target_arch = "wasm32")]
-            loader: None,
+            idle_loaders: Vec::new(),
+            loading: Vec::new(),
             failed: Vec::new(),
         }
     }

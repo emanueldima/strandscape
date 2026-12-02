@@ -16,7 +16,7 @@ pub struct WebApp(App);
 impl WebApp {
     pub async fn create(
         canvas: HtmlCanvasElement,
-        worker: Worker,
+        workers: Vec<Worker>,
         font_bytes: Vec<u8>,
         width: u32,
         height: u32,
@@ -25,7 +25,7 @@ impl WebApp {
     ) -> Result<WebApp, JsError> {
         let (app, css) = App::create(
             Target::from(canvas),
-            worker,
+            workers,
             font_bytes,
             Viewport {
                 width,

@@ -2,6 +2,8 @@ import init, { WebApp } from './pkg/strandscape.js';
 
 // Show the debug overlay, tile outlines, and tile IDs.
 const DEBUG = true;
+// Tiles loaded at once. Each worker can grow to about 400 MB of memory.
+const TILE_WORKERS = 3;
 
 async function run() {
   const canvas = document.getElementById('scene');
@@ -26,9 +28,10 @@ async function run() {
     canvas.width = viewport[0];
     canvas.height = viewport[1];
     const themeQuery = matchMedia('(prefers-color-scheme: dark)');
-    // Tiles load in a worker so decoding and meshing never block drawing.
-    const worker = new Worker(new URL('./tile-worker.js', import.meta.url), { type: 'module' });
-    const app = await WebApp.create(canvas, worker, bytes, ...viewport,
+    // Tiles load in workers so decoding and meshing never block drawing.
+    const workers = Array.from({ length: TILE_WORKERS }, () =>
+      new Worker(new URL('./tile-worker.js', import.meta.url), { type: 'module' }));
+    const app = await WebApp.create(canvas, workers, bytes, ...viewport,
       themeQuery.matches ? 'dark' : 'light');
     let previousTileIds;
     app.set_debug(DEBUG);
@@ -74,19 +77,23 @@ async function run() {
         measureFrame(timestamp, performance.now() - start);
         showPolygons();
         logActiveTiles();
-        app.fetch_next_tile()?.then(requestDraw, error => {
-          console.warn('Tile detail unavailable', error);
-          requestDraw();
-          if (retryTimer !== null) return;
-          retryTimer = setTimeout(() => {
-            retryTimer = null;
-            app.retry_tiles();
-            requestDraw();
-          }, 30000);
-        });
+        // Give every idle worker a tile.
+        let tile;
+        while ((tile = app.fetch_next_tile())) tile.then(requestDraw, retryLater);
       } catch (error) {
         report(error);
       }
+    }
+
+    function retryLater(error) {
+      console.warn('Tile detail unavailable', error);
+      requestDraw();
+      if (retryTimer !== null) return;
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        app.retry_tiles();
+        requestDraw();
+      }, 30000);
     }
 
     // Time a drawn frame until the browser can start the next one, drawn or not.

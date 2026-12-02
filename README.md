@@ -27,7 +27,7 @@ Information from multiple sources can be explored together, with its origins pre
 | `config` | Load shared layout settings and named dark/light themes from bundled JSON. |
 | `config::theme` | Validate theme types, colors, and opacity; convert sRGB hex to linear RGB. |
 | `events` | Parse and validate event data. |
-| `geography` | Expose each tile’s terrain and water meshes for scene construction; pack tiles as bytes and load them through the tile worker. |
+| `geography` | Expose each tile’s terrain and water meshes for scene construction; pack tiles as bytes and load them through the tile workers. |
 | `tiles` | Fetch vector and elevation tiles and build draped meshes. |
 | `composer` | Compose ordered events, distinct places, and selection emphasis independently of geography and rendering. |
 | `sculptor` | Combine event compositions and prepared map data into scene primitives. |
@@ -39,7 +39,7 @@ Information from multiple sources can be explored together, with its origins pre
 | `render::sphere` | Build billboard quads and render shaded sphere surfaces with depth. |
 | `render::text` | Maintain the glyph atlas and draw text. |
 | `web` | Adapt browser values to the application through a thin Wasm bridge; export the worker-side `TileWorker`. |
-| `web/app.js` | Download fonts, start the tile worker, forward browser theme preference and input, and schedule redraws. |
+| `web/app.js` | Download fonts, start the tile workers, forward browser theme preference and input, and schedule redraws. |
 | `web/tile-worker.js` | Fetch, decode, and mesh tiles off the main thread, replying with transferred bytes. |
 
 The example embeds `data/einstein.json`. Scene construction and rendering are separate calls:
@@ -50,7 +50,7 @@ web/app.js
 │   ├── config::load(browser preference) → layout + named theme
 │   ├── events::Dataset::parse(json) → Dataset
 │   ├── composer::build(dataset, selected) → event composition
-│   ├── geography::TileLoader::load(address) × 4 → four TileData values
+│   ├── geography::TileLoader::load(address) × 4, one per worker at a time → four TileData values
 │   │   └── worker: TileWorker::load → geography::fetch_tile → tiles::TileSource::fetch_tile
 │   │       └── geography::encode → transferred bytes → geography::decode
 │   └── sculptor::build(composition, tiles, config) → scene + selection bindings
