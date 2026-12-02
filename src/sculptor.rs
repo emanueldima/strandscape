@@ -477,7 +477,8 @@ impl TileMeshes {
         let projection = Projection::world(settings);
         let elevation_scale = projection.elevation_scale();
         let water_offset = projection.water_offset(tile.id);
-        let shading_scale = layout.map.terrain.shading_scale;
+        // Shade from exaggerated relief; true slopes are too gentle to see.
+        let steepness = layout.map.terrain.shading_scale / projection.scale as f32;
         let light = Vec3::new(-1.0, 2.0, -1.0).normalize();
         let mut peak = 0.0_f32;
         let mut land = Vec::new();
@@ -500,20 +501,17 @@ impl TileMeshes {
                 for point in points {
                     peak = peak.max(point.y);
                 }
-                // Shade from exaggerated relief; true slopes are too gentle to see.
-                let [a, b, c] = triangle.map(|[longitude, latitude, elevation]| {
-                    projection.project(latitude, longitude)
-                        + Vec3::Y * (elevation as f32 * shading_scale)
-                });
-                let mut normal = (b - a).cross(c - a).normalize_or_zero();
-                if normal.y < 0.0 {
-                    normal = -normal;
-                }
-                let factor = if height == LAND_OFFSET {
-                    1.0 + layout.map.terrain.shading
-                        * (normal.dot(light) / light.y - 1.0).clamp(-1.0, 1.0)
+                // Light each vertex by its own slope, so brightness blends across faces.
+                let factors = if height == LAND_OFFSET {
+                    indices.map(|i| {
+                        let [east, north] = tile.terrain.slopes[i as usize];
+                        let normal =
+                            Vec3::new(-east * steepness, 1.0, north * steepness).normalize();
+                        1.0 + layout.map.terrain.shading
+                            * (normal.dot(light) / light.y - 1.0).clamp(-1.0, 1.0)
+                    })
                 } else {
-                    1.0
+                    [1.0; 3]
                 };
                 faces.push(std::array::from_fn(|index| {
                     let tint = if height == LAND_OFFSET {
@@ -537,7 +535,7 @@ impl TileMeshes {
                         low[channel] + (high[channel] - low[channel]) * tint
                     });
                     for channel in &mut color[..3] {
-                        *channel = (*channel * factor).clamp(0.0, 1.0);
+                        *channel = (*channel * factors[index]).clamp(0.0, 1.0);
                     }
                     MeshVertex {
                         position: points[index],
@@ -816,6 +814,7 @@ mod tests {
         crate::{
             composer::Place,
             geography::{Label, fixture},
+            tiles::{Mesh, Terrain},
         },
     };
 
@@ -851,6 +850,28 @@ mod tests {
         let rise = face[1].y - face[0].y;
         let degree = face[0].distance(Vec3::new(face[2].x, face[0].y, face[2].z));
         assert!((rise / degree - 3.0 / 111.195).abs() < 1e-4);
+    }
+
+    #[test]
+    fn terrain_shades_smoothly() {
+        let settings = config::load(config::Kind::Dark).unwrap();
+        // A ridge whose two slopes meet along the edge from [0, 0] to [0, 1].
+        let mut tile = fixture(&[], &[]);
+        tile.terrain = Rc::new(Terrain::fixture(Mesh {
+            vertices: vec![
+                [0.0, 0.0, 400.0],
+                [0.0, 1.0, 400.0],
+                [-1.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+            ],
+            indices: vec![[0, 1, 2], [0, 3, 1]],
+        }));
+        let meshes = TileMeshes::build(&tile, &settings).meshes;
+        let [west, east] = [0, 1].map(|face| meshes[0].triangles[face].map(|v| v.color));
+
+        // Faces share the colors of shared vertices and blend toward their own.
+        assert_eq!([west[0], west[1]], [east[0], east[2]]);
+        assert_ne!(west[2], west[0]);
     }
 
     #[test]

@@ -2,6 +2,9 @@
 
 ## 2026-12-02
 
+- Request: smooth the pixelated terrain shading (Gouraud).
+- Each terrain triangle had one brightness, which showed as small steps on slopes. `tiles::Terrain` gained `slopes`, the rise at each vertex, computed by the workers and sent with the tile (about 0.5 MB more). `TileMeshes::build` now lights each vertex instead of each face; the shader, GPU vertices, and configuration are unchanged. `Frame::build_terrain` reads the heights into an array once, so slopes add about 7 ms per tile natively instead of 41 ms. Added slope, seam, transfer, and shading tests.
+
 - Request: draw rivers and names from OpenStreetMap (step 3, drawing names without overlaps).
 - `scene::Text` gained an optional `MapLabel` (rank and anchor). `Renderer::draw` lays out labels near the screen and shows those chosen by the new, pure `render::labels::select`; hidden labels lose their layout, so they cannot be picked. Sculptor names cities and waters from tiles and gaps. Event place names now follow the same rule, rank by event count, and use the stronger `ink` color. Themes gained `water_label`; `opacity.labels` now fades the other names (light: 0.7 → 0.9). Tiles carry up to 25 names instead of 15. Added selection and ranking tests.
 

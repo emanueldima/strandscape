@@ -22,6 +22,8 @@ pub(crate) struct Mesh {
 #[derive(Debug)]
 pub(crate) struct Terrain {
     pub(crate) mesh: Mesh,
+    // Rise at each mesh vertex, in meters per degree east and north, for smooth shading.
+    pub(crate) slopes: Vec<[f32; 2]>,
     bounds: [f64; 4],
     x: Vec<f64>,
     y: Vec<f64>,
@@ -34,7 +36,18 @@ impl Terrain {
         // Put every fixture face in the last cell, which every lookup selects.
         let mut cells = vec![0; CELL_SPAN * CELL_SPAN];
         cells.push(mesh.indices.len());
+        // Give each vertex the slope of its last face.
+        let mut slopes = vec![[0.0; 2]; mesh.vertices.len()];
+        for indices in &mesh.indices {
+            let face = indices.map(|index| mesh.vertices[index as usize]);
+            let [origin, east, north] =
+                [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]].map(|point| drape(point, face)[2]);
+            for &index in indices {
+                slopes[index as usize] = [(east - origin) as f32, (north - origin) as f32];
+            }
+        }
         Self {
+            slopes,
             bounds: [-180.0, -90.0, 180.0, 90.0],
             x: vec![-180.0; NODE_SPAN],
             y: vec![90.0; NODE_SPAN],
@@ -80,9 +93,10 @@ impl Terrain {
         None
     }
 
-    // Append the mesh and its lookup grid so a worker can hand terrain to the main thread.
+    // Append the mesh, its slopes, and its lookup grid so a worker can hand terrain to the main thread.
     pub(crate) fn encode(&self, output: &mut Vec<u8>) {
         self.mesh.encode(output);
+        write_slice(output, &self.slopes);
         write_slice(output, &self.bounds);
         write_slice(output, &self.x);
         write_slice(output, &self.y);
@@ -93,6 +107,10 @@ impl Terrain {
     // Read what `encode` wrote, advancing `input` past it.
     pub(crate) fn decode(input: &mut &[u8]) -> Result<Self, TileError> {
         let mesh = Mesh::decode(input)?;
+        let slopes: Vec<[f32; 2]> = read_slice(input)?;
+        if slopes.len() != mesh.vertices.len() {
+            return Err(TileError::InvalidMessage);
+        }
         let bounds = read_slice::<f64>(input)?
             .try_into()
             .map_err(|_| TileError::InvalidMessage)?;
@@ -114,6 +132,7 @@ impl Terrain {
         }
         Ok(Self {
             mesh,
+            slopes,
             bounds,
             x,
             y,
@@ -369,6 +388,15 @@ impl Frame {
         let nw = self.project(self.origin);
         let se = self.project(self.origin.map(|value| value + TILE_SIZE as f64));
         let bounds = [nw[0], se[1], se[0], nw[1]];
+        // Read each height once, with the extra ring of samples that edge slopes need.
+        let first = self.origin.map(|value| value - 1.5);
+        let mut heights = Vec::with_capacity(SAMPLE_SPAN * SAMPLE_SPAN);
+        for row in 0..SAMPLE_SPAN {
+            let y = (first[1] + row as f64).clamp(0.0, self.width);
+            for column in 0..SAMPLE_SPAN {
+                heights.push(sample([first[0] + column as f64, y])?);
+            }
+        }
         let mut nodes = Vec::with_capacity(NODE_SPAN * NODE_SPAN);
         let mut output = Builder::default();
         for row in 0..NODE_SPAN {
@@ -381,7 +409,7 @@ impl Frame {
                 nodes.push([
                     point[0],
                     point[1],
-                    sample([pixel[0], pixel[1].clamp(0.0, self.width)])?,
+                    heights[(row + 1) * SAMPLE_SPAN + column + 1],
                 ]);
             }
         }
@@ -404,8 +432,15 @@ impl Frame {
             }
         }
         cells.push(output.mesh.indices.len());
+        let slopes = output
+            .mesh
+            .vertices
+            .iter()
+            .map(|&vertex| self.slope(vertex, &heights))
+            .collect();
         Ok(Terrain {
             mesh: output.mesh,
+            slopes,
             bounds,
             cells,
             x: (0..NODE_SPAN).map(|column| nodes[column][0]).collect(),
@@ -413,6 +448,29 @@ impl Frame {
                 .map(|row| nodes[row * NODE_SPAN][1])
                 .collect(),
         })
+    }
+
+    // Compare heights one pixel to each side, interpolating between samples. Neighboring tiles
+    // hold the same samples, so slopes match along their shared edge.
+    fn slope(&self, [longitude, latitude, _]: [f64; 3], heights: &[f64]) -> [f32; 2] {
+        let height = |[x, y]: [f64; 2]| {
+            let [column, row] = [x - self.origin[0] + 1.5, y - self.origin[1] + 1.5];
+            let [u, v] = [column.fract(), row.fract()];
+            let index = row as usize * SAMPLE_SPAN + column as usize;
+            let top = heights[index] * (1.0 - u) + heights[index + 1] * u;
+            let below = index + SAMPLE_SPAN;
+            let bottom = heights[below] * (1.0 - u) + heights[below + 1] * u;
+            top * (1.0 - v) + bottom * v
+        };
+        let [x, y] = self.pixel([longitude, latitude]);
+        let rise = height([x + 1.0, y]) - height([x - 1.0, y]);
+        let east = rise * self.width / (2.0 * super::LONGITUDE_SPAN);
+
+        // The world's north and south edges have samples on one side only.
+        let [top, bottom] = [y - 1.0, y + 1.0].map(|y| y.clamp(0.0, self.width));
+        let rise = height([x, top]) - height([x, bottom]);
+        let north = rise / (self.project([x, top])[1] - self.project([x, bottom])[1]);
+        [east as f32, north as f32]
     }
 
     fn lift(
@@ -501,6 +559,7 @@ impl Builder {
 
 const CELL_SPAN: usize = TILE_SIZE + 1;
 const NODE_SPAN: usize = CELL_SPAN + 1;
+const SAMPLE_SPAN: usize = NODE_SPAN + 2;
 // A shared binary degree grid (~0.1 micrometers) prevents per-operation seam rounding.
 const GRID_SCALE: f64 = (1_u64 << 40) as f64;
 const GRID_UNIT: f64 = 1.0 / GRID_SCALE;

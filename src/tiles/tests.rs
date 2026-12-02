@@ -79,6 +79,7 @@ fn meshes_round_trip_as_bytes() {
 
     assert_eq!(terrain.mesh.vertices, tile.terrain.mesh.vertices);
     assert_eq!(terrain.mesh.indices, tile.terrain.mesh.indices);
+    assert_eq!(terrain.slopes, tile.terrain.slopes);
     assert_eq!(mesh.vertices, fill.vertices);
     assert_eq!(mesh.indices, fill.indices);
     for point in [[0.0, 0.0], [45.0, -30.0], [89.9, -66.5], [200.0, 0.0]] {
@@ -88,6 +89,37 @@ fn meshes_round_trip_as_bytes() {
     // Truncated messages fail instead of panicking.
     for length in [0, 3, terrain_length / 2, terrain_length - 1] {
         assert!(Terrain::decode(&mut &bytes[..length]).is_err());
+    }
+
+    // Every vertex needs its slope.
+    let mut terrain = terrain;
+    terrain.slopes.pop();
+    let mut bytes = Vec::new();
+    terrain.encode(&mut bytes);
+    assert!(Terrain::decode(&mut bytes.as_slice()).is_err());
+}
+
+#[test]
+fn slopes_measure_rise_per_degree() {
+    let info = TileInfo {
+        zoom: 3,
+        x: 4,
+        y: 2,
+    };
+    // Heights rise 2 m per pixel eastward and fall 3 m per pixel northward.
+    let tile = fixture_tile(info, Vec::new(), |x, y| (x * 2 + y * 3) as f64);
+    let pixels_per_degree = 8.0 * 256.0 / 360.0;
+    let terrain = &tile.terrain;
+    assert_eq!(terrain.slopes.len(), terrain.mesh.vertices.len());
+    for (&[_, latitude, _], slope) in terrain.mesh.vertices.iter().zip(&terrain.slopes) {
+        // Mercator stretches latitude by the secant.
+        let expected = [
+            2.0 * pixels_per_degree,
+            -3.0 * pixels_per_degree / latitude.to_radians().cos(),
+        ];
+        for (&slope, expected) in slope.iter().zip(expected) {
+            assert!((f64::from(slope) / expected - 1.0).abs() < 1e-4);
+        }
     }
 }
 
@@ -755,6 +787,30 @@ fn meshes_match_at_tile_seams() {
         );
         let boundary = location(info, [256.0, 256.0])[axis];
         let other = location(neighbor, [0.0, 0.0])[axis];
+
+        // Equal slopes light both sides alike.
+        let slopes = |terrain: &Terrain, boundary: f64| {
+            let mut slopes: Vec<_> = terrain
+                .mesh
+                .vertices
+                .iter()
+                .zip(&terrain.slopes)
+                .filter(|(p, _)| (p[axis] - boundary).abs() < 1e-10)
+                .map(|(p, &slope)| (p[1 - axis], slope))
+                .collect();
+            slopes.sort_by(|a, b| a.0.total_cmp(&b.0));
+            slopes
+        };
+        let [first, second] = [slopes(&a.terrain, boundary), slopes(&b.terrain, other)];
+        assert!(first.len() > 256);
+        assert_eq!(first.len(), second.len());
+        for (first, second) in first.iter().zip(&second) {
+            assert_eq!(first.0, second.0);
+            for (first, second) in first.1.iter().zip(second.1) {
+                assert!((first - second).abs() < 0.01, "{first} {second}");
+            }
+        }
+
         for (a, b) in [
             (&a.terrain.mesh, &b.terrain.mesh),
             (

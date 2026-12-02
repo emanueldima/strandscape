@@ -159,6 +159,9 @@ features. `Mesh.vertices` holds longitude/latitude/elevation triples and
 the 256 × 256 pixel-centered elevation samples; a neighboring sample halo supplies
 border faces, which are clipped to the tile bounds. Heights remain in meters,
 including negative values. A full-resolution tile contains roughly 133,000 faces.
+`Terrain.slopes` holds the rise at each mesh vertex in meters per degree east and north.
+`sculptor` lights each vertex by its slope, and the GPU blends the colors across faces
+(Gouraud shading). Same-zoom neighbors have matching slopes along their shared edge.
 
 Polygon features additionally expose `Feature.fill: Option<Rc<Mesh>>`. Fills cover
 polygon interiors, preserve holes and disconnected pieces, and are clipped to the
