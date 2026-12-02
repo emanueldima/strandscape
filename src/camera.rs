@@ -7,6 +7,7 @@ pub(crate) struct Camera {
     vertical_fov: f32,
     near: f32,
     far: f32,
+    initial_distance: f32,
 }
 
 pub(crate) struct CameraConfig {
@@ -31,6 +32,7 @@ impl Camera {
             vertical_fov: config.vertical_fov,
             near: config.near,
             far: config.far,
+            initial_distance: config.position.distance(config.focus).max(MIN_DISTANCE),
         };
         camera.aim();
         camera
@@ -38,6 +40,11 @@ impl Camera {
 
     pub(crate) fn distance(&self) -> f32 {
         self.position.distance(self.focus)
+    }
+
+    // Ratio of the current distance to the initial one, e.g. 0.5 at twice the initial zoom.
+    pub(crate) fn lift_scale(&self) -> f32 {
+        self.distance() / self.initial_distance
     }
 
     pub(crate) fn orbit(&mut self, delta: Vec2) {
@@ -76,7 +83,12 @@ impl Camera {
 
         // Scale viewport-height deltas at the focus depth for consistent scrolling.
         let span = 2.0 * self.position.distance(self.focus) * (self.vertical_fov * 0.5).tan();
-        let movement = self.rotation * Vec3::new(delta.x, -delta.y, 0.0) * span;
+        // Slide along the ground, where tilting foreshortens movement toward the horizon.
+        let right = self.rotation * Vec3::X;
+        let forward = Vec3::Y.cross(right);
+        let slope = (self.rotation * Vec3::Z).y;
+        let slope = slope.abs().max(MIN_PAN_SLOPE).copysign(slope);
+        let movement = (right * delta.x - forward * (delta.y / slope)) * span;
         self.position += movement;
         self.focus += movement;
     }
@@ -145,7 +157,9 @@ impl Camera {
             return None;
         }
 
-        let projection = Mat4::perspective_rh(self.vertical_fov, aspect, self.near, self.far);
+        // Follow the zoom, keeping depth precision proportional to the view.
+        let near = self.near * self.lift_scale().max(MIN_DISTANCE / self.initial_distance);
+        let projection = Mat4::perspective_rh(self.vertical_fov, aspect, near, self.far);
         let world_from_view = Mat4::from_rotation_translation(self.rotation, self.position);
         let matrix = projection * world_from_view.inverse();
         matrix.is_finite().then_some(matrix)
@@ -170,6 +184,8 @@ impl Camera {
 
 const MIN_DISTANCE: f32 = 0.25;
 const MAX_DISTANCE: f32 = 50.0;
+// Limits horizontal speed when looking toward the horizon.
+const MIN_PAN_SLOPE: f32 = 0.2;
 const MAX_PITCH: f32 = 89.0_f32.to_radians();
 const ORBIT_SPEED: f32 = std::f32::consts::PI;
 const ZOOM_SPEED: f32 = 0.001;
@@ -241,37 +257,37 @@ mod tests {
     }
 
     #[test]
-    fn pan_moves_in_view_plane() {
-        for orbit in [Vec2::ZERO, Vec2::new(0.2, 0.1)] {
+    fn pan_stays_on_ground() {
+        for orbit in [Vec2::ZERO, Vec2::new(0.2, 0.1), Vec2::new(-0.4, 0.3)] {
             for scroll in [0.0, -500.0] {
-                let mut camera = camera();
+                let mut camera = Camera::new(CameraConfig {
+                    position: Vec3::Y * 6.0,
+                    focus: Vec3::ZERO,
+                    vertical_fov: 45.0_f32.to_radians(),
+                    near: 0.1,
+                    far: 100.0,
+                });
+                // Positive vertical drags tilt away from the overhead view.
                 camera.orbit(orbit);
                 camera.zoom(scroll);
                 let position = camera.position;
                 let focus = camera.focus;
                 let rotation = camera.rotation;
-                let delta = Vec2::new(0.1, 0.2);
-                camera.pan(delta);
+                camera.pan(Vec2::new(0.001, 0.002));
 
                 let movement = camera.position - position;
-                let span = 2.0 * position.distance(focus) * (camera.vertical_fov * 0.5).tan();
-                assert!(
-                    movement.abs_diff_eq(rotation * Vec3::new(0.1, -0.2, 0.0) * span, TOLERANCE)
-                );
+                assert!(movement.y.abs() < 1e-6, "drifted by {movement}");
                 assert!(camera.focus.abs_diff_eq(focus + movement, TOLERANCE));
                 assert_eq!(camera.rotation, rotation);
 
-                for aspect in [0.5, 1.0, 2.0] {
-                    let point = camera
-                        .clip_from_world(aspect)
-                        .unwrap()
-                        .project_point3(focus);
-                    assert!(
-                        point
-                            .truncate()
-                            .abs_diff_eq(Vec2::new(-0.2 / aspect, 0.4), TOLERANCE)
-                    );
-                }
+                // The map follows the pointer at the focus, at any tilt.
+                let point = camera.clip_from_world(2.0).unwrap().project_point3(focus);
+                assert!(
+                    point
+                        .truncate()
+                        .abs_diff_eq(Vec2::new(-0.001, 0.004), 0.0001),
+                    "moved to {point}"
+                );
             }
         }
     }

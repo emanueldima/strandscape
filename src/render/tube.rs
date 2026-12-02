@@ -184,6 +184,7 @@ mod tests {
             let projection = Mat4::perspective_rh(0.8, viewport.x / viewport.y, 0.1, 100.0);
             for depths in [[2.0, 2.0], [5.0, 10.0], [20.0, 5.0]] {
                 let tube = Tube {
+                    lifts: [0.0; 2],
                     start: Vec3::new(-0.5, 0.0, -depths[0]),
                     end: Vec3::new(0.5, 0.0, -depths[1]),
                     radius: 1.0,
@@ -210,6 +211,7 @@ mod tests {
             (Vec3::new(0.0, 0.0, -200.0), Vec3::new(0.0, 1.0, -3.0)),
         ] {
             let tube = Tube {
+                lifts: [0.0; 2],
                 start,
                 end,
                 radius: 1.0,
@@ -256,6 +258,7 @@ mod tests {
             (Vec3::NAN, Vec3::Z * -10.0, 1.0),
         ] {
             let tube = Tube {
+                lifts: [0.0; 2],
                 start,
                 end,
                 radius,

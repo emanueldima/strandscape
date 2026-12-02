@@ -106,7 +106,7 @@ pub(crate) fn build(
     let mut height_range = [0.0_f32; 2];
     let projection = if let Some(map) = map {
         let projection = Projection::world(settings);
-        let elevation_scale = layout.map.terrain.elevation_scale;
+        let elevation_scale = projection.elevation_scale();
         for tile in map {
             let prepared = cache
                 .entry(tile.id)
@@ -191,17 +191,32 @@ pub(crate) fn build(
             .find_map(|tile| tile.terrain.height([place.longitude, place.latitude]))
             .ok_or(BuildError::MissingGround)?;
         let ground = projection.project(place.latitude, place.longitude)
-            + Vec3::Y * (elevation as f32 * layout.map.terrain.elevation_scale);
+            + Vec3::Y * (elevation as f32 * projection.elevation_scale());
         // Keep event positions in world units; rendering sizes dots and tubes in pixels.
         let point = Vec3::new(ground.x, height, ground.z);
-        tube(&mut items, ground, point, colors.stem.linear, settings);
-        if let Some(previous) = previous {
-            tube(&mut items, previous, point, colors.accent.linear, settings);
+        // Lifts shrink with zoom, so events stay in view close to the ground.
+        let lift = point.y - ground.y;
+        tube(
+            &mut items,
+            [ground, point],
+            [0.0, lift],
+            colors.stem.linear,
+            settings,
+        );
+        if let Some((previous, previous_lift)) = previous {
+            tube(
+                &mut items,
+                [previous, point],
+                [previous_lift, lift],
+                colors.accent.linear,
+                settings,
+            );
         }
-        previous = Some(point);
+        previous = Some((point, lift));
         bindings.insert(items.len(), Target::Entry(entry.id.clone()));
         items.push(Item::Sphere(Sphere {
             center: point,
+            lift,
             radius: layout.events.radius
                 * if entry.emphasis == Emphasis::Selected {
                     layout.selected_scale
@@ -395,17 +410,19 @@ pub(crate) fn build(
         position: focus + Vec3::Y * distance,
         focus,
         vertical_fov: fov,
-        near: 0.1,
+        near: distance * NEAR_RATIO,
         far: (distance + 1.0).max(200.0),
     });
 
-    let elevation_scale = f64::from(layout.map.terrain.elevation_scale);
     Ok(Output {
-        map_frame: projection.map(|p| MapFrame {
-            origin: [0.0, 0.0],
-            units_per_degree: p.scale,
-            elevation_units_per_meter: elevation_scale,
-            elevation_range_m: height_range.map(|height| f64::from(height) / elevation_scale),
+        map_frame: projection.map(|p| {
+            let elevation_scale = f64::from(p.elevation_scale());
+            MapFrame {
+                origin: [0.0, 0.0],
+                units_per_degree: p.scale,
+                elevation_units_per_meter: elevation_scale,
+                elevation_range_m: height_range.map(|height| f64::from(height) / elevation_scale),
+            }
         }),
         scene: Scene::new(SceneConfig { camera, items }),
         bindings,
@@ -422,7 +439,8 @@ impl TileMeshes {
         let layout = &settings.layout;
         let colors = &settings.theme.colors;
         let projection = Projection::world(settings);
-        let elevation_scale = layout.map.terrain.elevation_scale;
+        let elevation_scale = projection.elevation_scale();
+        let shading_scale = layout.map.terrain.shading_scale;
         let light = Vec3::new(-1.0, 2.0, -1.0).normalize();
         let mut height_range = [0.0_f32; 2];
         let mut land = Vec::new();
@@ -447,7 +465,11 @@ impl TileMeshes {
                     height_range[0] = height_range[0].min(point.y);
                     height_range[1] = height_range[1].max(point.y);
                 }
-                let [a, b, c] = points;
+                // Shade from exaggerated relief; true slopes are too gentle to see.
+                let [a, b, c] = triangle.map(|[longitude, latitude, elevation]| {
+                    projection.project(latitude, longitude)
+                        + Vec3::Y * (elevation as f32 * shading_scale)
+                });
                 let mut normal = (b - a).cross(c - a).normalize_or_zero();
                 if normal.y < 0.0 {
                     normal = -normal;
@@ -520,6 +542,11 @@ impl Projection {
             -(latitude * self.scale) as f32,
         )
     }
+
+    // World units per meter, matching the map's north/south scale.
+    fn elevation_scale(&self) -> f32 {
+        (self.scale / METERS_PER_DEGREE) as f32
+    }
 }
 
 // Outline a tile and print its ID inside the northwest corner, e.g. "2/1/1".
@@ -539,6 +566,7 @@ fn outline_tile(
         items.push(Item::Tube(Tube {
             start: corners[index],
             end: corners[(index + 1) % corners.len()],
+            lifts: [0.0; 2],
             radius: settings.layout.line_width * 0.5,
             color,
         }));
@@ -564,9 +592,13 @@ fn outline_tile(
 
 const TILE_LABEL_INSET_PX: f32 = 4.0;
 const MIN_TIME_SPAN: f64 = 1.0;
-const LAND_OFFSET: f32 = 0.005;
-const LAKE_OFFSET: f32 = 0.01;
-const SURFACE_OFFSET: f32 = 0.015;
+const METERS_PER_DEGREE: f64 = 111_195.0;
+// Near plane as a share of the camera distance.
+const NEAR_RATIO: f32 = 0.05;
+// World units; just enough depth separation to draw water over its terrain.
+const LAND_OFFSET: f32 = 0.0;
+const LAKE_OFFSET: f32 = 0.0005;
+const SURFACE_OFFSET: f32 = 0.001;
 const LAND_TINT_START_M: f32 = 500.0;
 const LAND_TINT_END_M: f32 = 4000.0;
 const LAYOUT_STEPS: usize = 32;
@@ -606,7 +638,13 @@ fn timeline_positions(entries: &[Entry], width: f32, style: &config::Timeline) -
     positions
 }
 
-fn tube(items: &mut Vec<Item>, start: Vec3, end: Vec3, color: [f32; 4], settings: &config::Config) {
+fn tube(
+    items: &mut Vec<Item>,
+    [start, end]: [Vec3; 2],
+    lifts: [f32; 2],
+    color: [f32; 4],
+    settings: &config::Config,
+) {
     if start.distance_squared(end) <= f32::EPSILON * f32::EPSILON {
         return;
     }
@@ -615,6 +653,7 @@ fn tube(items: &mut Vec<Item>, start: Vec3, end: Vec3, color: [f32; 4], settings
     items.push(Item::Tube(Tube {
         start,
         end,
+        lifts,
         radius: settings.layout.line_width * 0.5,
         color: [
             color[0],
@@ -656,6 +695,40 @@ mod tests {
     };
 
     #[test]
+    fn terrain_keeps_shaded_colors() {
+        let settings = config::load(config::Kind::Dark).unwrap();
+        // Slopes facing away from and toward the light, with 3,000 m of relief per degree.
+        let tile = fixture(
+            &[
+                [[0.0, 0.0, 0.0], [1.0, 0.0, 3000.0], [0.0, 1.0, 0.0]],
+                [[0.0, 0.0, 3000.0], [1.0, 0.0, 0.0], [0.0, 1.0, 3000.0]],
+            ],
+            &[],
+        );
+        let meshes = TileMeshes::build(&tile, &settings).meshes;
+        let colors: Vec<_> = meshes[0]
+            .triangles
+            .iter()
+            .map(|face| face[0].color)
+            .collect();
+        // Captured while terrain was still drawn at the shading scale.
+        for (color, expected) in colors.iter().zip([
+            [0.0587504, 0.1338993, 0.06946056, 1.0],
+            [0.20060438, 0.14682408, 0.10816943, 1.0],
+        ]) {
+            for (channel, expected) in color.iter().zip(expected) {
+                assert!((channel - expected).abs() < 1e-6);
+            }
+        }
+
+        // One degree of latitude spans about 111 km, horizontally and vertically.
+        let face = meshes[0].triangles[0].map(|vertex| vertex.position);
+        let rise = face[1].y - face[0].y;
+        let degree = face[0].distance(Vec3::new(face[2].x, face[0].y, face[2].z));
+        assert!((rise / degree - 3.0 / 111.195).abs() < 1e-4);
+    }
+
+    #[test]
     fn debug_outlines_tiles() {
         let settings = config::load(config::Kind::Dark).unwrap();
         let composition = Composition {
@@ -695,7 +768,7 @@ mod tests {
         // Four edges and one label follow the ordinary items, keeping bindings valid.
         let extra = &shown.scene.items[hidden.scene.items.len()..];
         assert_eq!(extra.len(), 5);
-        let peak = 1000.0 * settings.layout.map.terrain.elevation_scale + LAND_OFFSET;
+        let peak = 1000.0 * Projection::world(&settings).elevation_scale() + LAND_OFFSET;
         for index in 0..4 {
             let (Item::Tube(edge), Item::Tube(next)) = (&extra[index], &extra[(index + 1) % 4])
             else {
@@ -1065,7 +1138,7 @@ mod tests {
                 stem.start,
                 Vec3::new(
                     point.x,
-                    ELEVATION_M as f32 * layout.map.terrain.elevation_scale,
+                    ELEVATION_M as f32 * Projection::world(&settings).elevation_scale(),
                     point.z
                 )
             );

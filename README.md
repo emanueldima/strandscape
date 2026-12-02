@@ -73,7 +73,7 @@ A missing required ground height returns a build error. Composer has no geograph
 layout, font, viewport, or scene dependency.
 
 The current experiment uses one map with a chronological polyline above it.
-Each active tile supplies terrain and water polygons. Terrain has compressed 3D relief with subtle northwest lighting.
+Each active tile supplies terrain and water polygons. Terrain relief uses the same scale as the map, without exaggeration. Its subtle northwest lighting is computed from exaggerated slopes, so relief stays readable.
 Per-vertex colors blend through green, muted yellow, brown, and gray-white, with evenly spaced stops from 500–4,000 m, interpolated by the shader.
 Water polygons, place markers, and stem feet follow the same surface;
 event heights continue to encode time independently of terrain.
@@ -86,7 +86,8 @@ The app retains the map across scene rebuilds.
 The initial view looks straight down, with north at the top, and temporarily fits
 the whole world above the HUD timeline.
 Longitude and latitude determine horizontal position; elapsed time determines
-height across a shallow 0.9-unit span. Place names sit on the map; 3D events use
+height across a shallow 0.9-unit span. Event heights above the ground shrink in proportion
+to the camera distance, so events stay in view at every zoom. Place names sit on the map; 3D events use
 shaded sphere impostors with surface depth and matching projected-circle picking, without labels.
 Event dots stay 8 CSS pixels across (12 when selected); connecting tubes and vertical stems
 stay 2 CSS pixels thick, including segments whose ends have different depths.
@@ -113,8 +114,8 @@ Its `default_themes.dark` and `default_themes.light` values name theme files in
 the same directory, without `.json`. The supplied themes are `config/dark.json`
 and `config/light.json`; each declares its `kind`, palette, and opacity.
 Colors use sRGB `#RRGGBB` or `#RRGGBBAA` notation.
-`layout.map.terrain` sets `elevation_scale` (world units per meter) and `shading` (0–1).
-The elevation scale defaults to 0.02 world units per kilometer. Theme `colors.land`, `colors.foothill`, `colors.highland`, and `colors.peak`
+`layout.map.terrain` sets `shading_scale` (world units per meter, for lighting only) and `shading` (0–1).
+The shading scale defaults to 0.02 world units per kilometer, about 57 times the true scale. Theme `colors.land`, `colors.foothill`, `colors.highland`, and `colors.peak`
 set the elevation palette.
 Theme `opacity.places` sets disc opacity. `layout.map.marker_size` and `layout.text.label_gap` set the disc diameter
 and name gap in CSS pixels; `layout.text.size × layout.text.scale` sets place-label font size.

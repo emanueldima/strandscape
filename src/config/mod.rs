@@ -35,7 +35,7 @@ pub(crate) struct Map {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Terrain {
-    pub(crate) elevation_scale: f32,
+    pub(crate) shading_scale: f32,
     pub(crate) shading: f32,
 }
 
@@ -109,8 +109,8 @@ fn parse(json: &str, kind: Kind) -> Result<Config, ConfigError> {
         ("map.min_margin", layout.map.min_margin),
         ("map.marker_size", f64::from(layout.map.marker_size)),
         (
-            "map.terrain.elevation_scale",
-            f64::from(layout.map.terrain.elevation_scale),
+            "map.terrain.shading_scale",
+            f64::from(layout.map.terrain.shading_scale),
         ),
         ("events.radius", f64::from(layout.events.radius)),
         ("text.size", f64::from(layout.text.size)),
@@ -213,7 +213,7 @@ mod tests {
             ));
         }
         for (field, value) in [
-            ("elevation_scale", serde_json::json!(0)),
+            ("shading_scale", serde_json::json!(0)),
             ("shading", serde_json::json!(1.1)),
         ] {
             let mut file = original.clone();

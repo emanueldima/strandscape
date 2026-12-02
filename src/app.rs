@@ -638,7 +638,9 @@ mod tests {
                 _ => {}
             }
         }
-        assert!(highest > 1_000.0 * style.map.terrain.elevation_scale);
+        // The fixture peaks at 1,500 m, drawn at the map's own scale.
+        let units_per_meter = style.map.width / 360.0 / 111_195.0;
+        assert!((f64::from(highest) / units_per_meter - 1_500.0).abs() < 1.0);
         assert!(highest < style.events.height_base);
     }
 

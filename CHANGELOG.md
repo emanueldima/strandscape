@@ -2,6 +2,9 @@
 
 ## 2026-12-02
 
+- Request: draw heights at their real scale with unchanged colors, and keep events in view when zooming in.
+- Sculptor derives the terrain scale from the map; `layout.map.terrain.elevation_scale` became `shading_scale` and affects lighting only. Spheres and tubes carry the part of their height that follows `Camera::lift_scale`, applied when drawing and picking. Panning now slides along the ground instead of the view plane, the near plane follows the zoom, and water sits closer to its terrain. Added failing-then-passing scale, event-visibility, and panning tests; a golden test pins the shaded colors.
+
 - Request: fix the stall while scrolling to zoom.
 - Each scroll event tested the cursor ray against every triangle of all active tiles. `Mesh::hit` now first tests the ray against the mesh's bounding box and skips the mesh on a miss. APIs unchanged. Added a failing-then-passing ray/box test.
 

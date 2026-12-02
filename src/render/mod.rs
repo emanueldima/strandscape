@@ -94,6 +94,7 @@ impl Renderer {
             },
         };
 
+        let lift_scale = scene.camera.lift_scale();
         let mut tubes = Vec::new();
         let mut triangles = 0;
 
@@ -137,12 +138,14 @@ impl Renderer {
                         .extend(dot_vertices(dot, clip_from_local));
                 }
                 Item::Sphere(sphere) => {
-                    if let Some(vertices) = sphere::build(sphere, clip_from_world, viewport) {
+                    if let Some(vertices) =
+                        sphere::build(&sphere.lifted(lift_scale), clip_from_world, viewport)
+                    {
                         list.spheres.extend(vertices);
                     }
                 }
                 Item::Tube(tube) => {
-                    tubes.push(&*tube);
+                    tubes.push(tube.lifted(lift_scale));
                 }
                 Item::Text(text) => {
                     let layout = self.fonts.layout(&text.spec)?;
@@ -170,7 +173,7 @@ impl Renderer {
         }
 
         sort_tubes(&mut tubes, clip_from_world);
-        for tube in tubes {
+        for tube in &tubes {
             if let Some(vertices) = tube::build(tube, clip_from_world, viewport) {
                 list.tubes.extend(vertices);
             }
@@ -267,7 +270,7 @@ const QUAD: [[f32; 2]; 6] = [
     [-0.5, 0.5],
 ];
 
-fn sort_tubes(tubes: &mut [&Tube], clip_from_world: Mat4) {
+fn sort_tubes(tubes: &mut [Tube], clip_from_world: Mat4) {
     // Blend far tubes first, using view depth rather than distance from the eye.
     let depth = |tube: &Tube| (clip_from_world * ((tube.start + tube.end) * 0.5).extend(1.0)).w;
     tubes.sort_by(|a, b| depth(b).total_cmp(&depth(a)));
@@ -339,6 +342,7 @@ mod tests {
     #[test]
     fn tube_order_follows_camera() {
         let tubes = [Vec3::X * -2.0, Vec3::new(1.0, 0.0, 1.0), Vec3::Z * -2.0].map(|center| Tube {
+            lifts: [0.0; 2],
             start: center - Vec3::Y,
             end: center + Vec3::Y,
             radius: 0.1,
@@ -347,7 +351,7 @@ mod tests {
         for (eye, order) in [(Vec3::Z * 6.0, [2, 0, 1]), (Vec3::X * 6.0, [0, 2, 1])] {
             let clip = Mat4::perspective_rh(45.0_f32.to_radians(), 1.0, 0.1, 100.0)
                 * Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y);
-            let mut sorted: Vec<_> = tubes.iter().collect();
+            let mut sorted = tubes;
             sort_tubes(&mut sorted, clip);
             for (tube, index) in sorted.into_iter().zip(order) {
                 assert_eq!(tube.start, tubes[index].start);

@@ -11,7 +11,7 @@
       "min_margin": 1.0,
       "marker_size": 8.0,
       "terrain": {
-        "elevation_scale": 0.00002,
+        "shading_scale": 0.00002,
         "shading": 0.35
       }
     },

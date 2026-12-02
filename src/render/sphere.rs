@@ -157,6 +157,7 @@ mod tests {
             for depth in [2.0, 5.0, 20.0] {
                 for radius in [4.0, 6.0] {
                     let sphere = Sphere {
+                        lift: 0.0,
                         center: Vec3::new(0.2, -0.1, -depth),
                         radius,
                         color: [1.0; 4],
@@ -187,6 +188,7 @@ mod tests {
             (-5.0, f32::NAN, false),
         ] {
             let sphere = Sphere {
+                lift: 0.0,
                 center: Vec3::Z * z,
                 radius,
                 color: [1.0; 4],

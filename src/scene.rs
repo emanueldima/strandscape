@@ -71,16 +71,22 @@ pub(crate) struct Dot {
     pub(crate) color: [f32; 4],
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Sphere {
     pub(crate) center: Vec3,
+    // Part of the center's height that shrinks as the camera zooms in.
+    pub(crate) lift: f32,
     // CSS pixels; the renderer reconstructs surface relief at the anchor's depth.
     pub(crate) radius: f32,
     pub(crate) color: [f32; 4],
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Tube {
     pub(crate) start: Vec3,
     pub(crate) end: Vec3,
+    // Shrinking heights of the start and end, as for spheres.
+    pub(crate) lifts: [f32; 2],
     // CSS pixels along the entire projected centerline.
     pub(crate) radius: f32,
     pub(crate) color: [f32; 4],
@@ -192,7 +198,9 @@ impl Scene {
             .filter(|(index, _)| eligible(*index))
             .filter_map(|(index, item)| {
                 let point = match item {
-                    Item::Sphere(sphere) => sphere.hit(point, projection, viewport)?,
+                    Item::Sphere(sphere) => sphere
+                        .lifted(self.camera.lift_scale())
+                        .hit(point, projection, viewport)?,
                     _ => ray.origin + ray.direction * item.hit(&ray, Space::World)?,
                 };
                 point.is_finite().then_some(Hit { item: index, point })
@@ -375,6 +383,12 @@ impl Item {
 }
 
 impl Sphere {
+    // Place the sphere at the camera's current `lift_scale`.
+    pub(crate) fn lifted(mut self, scale: f32) -> Self {
+        self.center.y -= self.lift * (1.0 - scale);
+        self
+    }
+
     pub(crate) fn project(&self, projection: Mat4, viewport: Vec2) -> Option<(Vec4, f32)> {
         let center = projection * self.center.extend(1.0);
         if !center.is_finite()
@@ -411,6 +425,15 @@ impl Sphere {
         let surface = self.center + normal * radius;
         let clip = projection * surface.extend(1.0);
         (clip.z >= 0.0 && clip.z <= clip.w).then_some(surface)
+    }
+}
+
+impl Tube {
+    // Place both ends at the camera's current `lift_scale`.
+    pub(crate) fn lifted(mut self, scale: f32) -> Self {
+        self.start.y -= self.lifts[0] * (1.0 - scale);
+        self.end.y -= self.lifts[1] * (1.0 - scale);
+        self
     }
 }
 
@@ -463,6 +486,41 @@ mod tests {
         super::*,
         crate::{camera::CameraConfig, text::FontId},
     };
+
+    #[test]
+    fn lifted_events_stay_in_view() {
+        // Look obliquely at an event 1.6 units above the ground, then zoom far below it.
+        let mut scene = Scene::new(SceneConfig {
+            camera: Camera::new(CameraConfig {
+                position: Vec3::new(0.0, 12.0, 9.0),
+                focus: Vec3::ZERO,
+                vertical_fov: 45.0_f32.to_radians(),
+                near: 0.1,
+                far: 100.0,
+            }),
+            items: vec![Item::Sphere(Sphere {
+                center: Vec3::Y * 1.6,
+                lift: 1.6,
+                radius: 4.0,
+                color: [1.0; 4],
+            })],
+        });
+        let viewport = Vec2::new(800.0, 600.0);
+        let project = |scene: &Scene| {
+            let clip = scene.camera.clip_from_world(4.0 / 3.0).unwrap();
+            let Item::Sphere(sphere) = &scene.items[0] else {
+                unreachable!()
+            };
+            let sphere = sphere.lifted(scene.camera.lift_scale());
+            clip.project_point3(sphere.center).truncate()
+        };
+        let before = project(&scene);
+        assert!(scene.pick(before, viewport, |_| true).is_some());
+
+        scene.camera.zoom(-100_000.0);
+        assert!(project(&scene).abs_diff_eq(before, 0.001));
+        assert!(scene.pick(before, viewport, |_| true).is_some());
+    }
 
     #[test]
     fn culls_meshes_outside_view() {
@@ -668,6 +726,7 @@ mod tests {
     fn picks_pixel_sphere_bounds() {
         let viewport = Vec2::new(800.0, 600.0);
         let mut scene = scene(vec![Item::Sphere(Sphere {
+            lift: 0.0,
             center: Vec3::ZERO,
             radius: 4.0,
             color: [1.0; 4],
@@ -805,6 +864,7 @@ mod tests {
         let scene = scene(vec![
             plane(Vec3::Z * 2.0, Quat::IDENTITY, Vec3::ONE),
             Item::Sphere(Sphere {
+                lift: 0.0,
                 center: Vec3::ZERO,
                 radius: 1.0,
                 color: [1.0; 4],
@@ -883,6 +943,7 @@ mod tests {
     fn picks_spheres_from_any_angle() {
         let viewport = Vec2::new(800.0, 600.0);
         let mut scene = scene(vec![Item::Sphere(Sphere {
+            lift: 0.0,
             center: Vec3::ZERO,
             radius: 4.0,
             color: [1.0; 4],
@@ -910,11 +971,13 @@ mod tests {
         // A larger rear sphere can have the nearest surface despite its center depth.
         let mut scene = scene(vec![
             Item::Sphere(Sphere {
+                lift: 0.0,
                 center: Vec3::ZERO,
                 radius: 40.0,
                 color: [1.0; 4],
             }),
             Item::Sphere(Sphere {
+                lift: 0.0,
                 center: Vec3::Z * 0.5,
                 radius: 2.0,
                 color: [1.0; 4],
