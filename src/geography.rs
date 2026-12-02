@@ -5,7 +5,7 @@ use {
 
 pub(crate) use crate::tiles::TileError;
 #[cfg(target_arch = "wasm32")]
-pub(crate) use crate::tiles::{Config, TileSource};
+pub(crate) use crate::tiles::TileSource;
 #[cfg(target_arch = "wasm32")]
 use {
     js_sys::{Array, Promise, Uint8Array},
@@ -65,6 +65,16 @@ impl TileLoader {
     }
 }
 
+// Worker-side source for `fetch_tile`. Other layers are never drawn and slow to mesh.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn tile_source() -> Result<TileSource, TileError> {
+    TileSource::new(crate::tiles::Config {
+        layers: Some(vec![WATER_LAYER.into()]),
+        tile_capacity: 1,
+        ..Default::default()
+    })
+}
+
 #[cfg(target_arch = "wasm32")]
 pub(crate) async fn fetch_tile(
     source: &mut TileSource,
@@ -74,7 +84,7 @@ pub(crate) async fn fetch_tile(
     let water = tile
         .layers
         .iter()
-        .filter(|layer| layer.name == "water")
+        .filter(|layer| layer.name == WATER_LAYER)
         .flat_map(|layer| &layer.features)
         .filter_map(|feature| feature.fill.clone())
         .collect();
@@ -84,6 +94,9 @@ pub(crate) async fn fetch_tile(
         water,
     })
 }
+
+#[cfg(target_arch = "wasm32")]
+const WATER_LAYER: &str = "water";
 
 // Pack a tile for transfer between threads: id, terrain, then water meshes.
 pub(crate) fn encode(tile: &TileData) -> Vec<u8> {

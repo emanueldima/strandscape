@@ -66,7 +66,7 @@ web/app.js
 ```
 
 `composer::Composition` owns the title, chronological strand, and distinct places.
-App retains each zoom-one tile separately. Sculptor projects the tiles into the
+App retains the four zoom-one tiles and recently used finer ones. Sculptor projects the tiles into the
 same world frame and samples their terrain meshes at place coordinates to position
 markers and stem feet. Event heights continue to encode time independently.
 A missing required ground height returns a build error. Composer has no geography,
@@ -185,21 +185,34 @@ return `Rc<TileData>` so cache hits share geometry. Caches retain recently used
 entries and evict the least recent; returned data remains valid after eviction.
 HTTP uses the browser cache as well. Fetch/decode failures are not cached, and a
 request retains all required grids while building, even with a smaller cache.
-The app fetches all four zoom-one tiles at startup. They meet at Greenwich and the
-equator and extend to about 85° north and south. At twice the initial zoom, the app fetches the four zoom-two
-children of each visible parent, one tile at a time. The current view stays in use until the
-entire replacement set has render meshes and GPU buffers. Terrain, water, and
-marker heights switch together. Returning to a prepared level reuses its meshes
-and buffers. Changing theme invalidates the colored meshes and their buffers.
+The app fetches all four zoom-one tiles at startup and keeps them. They meet at Greenwich
+and the equator and extend to about 85° north and south, and they supply ground heights
+for places outside the drawn tiles. `Config.layers` limits which vector layers are meshed;
+the app keeps only `water`.
+
+On each draw, the app asks `tile_selection` for the tiles that would show the view at full
+detail: zooms 1–10, split when wider than 768 CSS pixels, 20 tiles at most. `TileStore::plan`
+covers them with ready tiles. A coarse tile gives way to its children once all wanted ones
+are ready, so areas sharpen one by one and tiles never overlap. After a jump of several
+levels, tiles two levels coarser load first as a preview. Tiles load one at a time, nearest
+first, and each draw stages at most one tile's meshes and GPU buffers. Beyond 36 loaded
+tiles, the least recently used are freed with their meshes and buffers. Changing theme
+invalidates the colored meshes and their buffers.
 
 The separate, pure `tile_selection` module selects camera-visible XYZ addresses
-at a caller-supplied zoom without fetching or rendering:
+without fetching or rendering:
 
 ```rust
-let requested = tile_selection::select_tiles(
+let wanted = tile_selection::select_tiles(
     camera.clip_from_world(aspect).ok_or(tile_selection::SelectError::InvalidView)?,
     &map_frame,
-    &tile_selection::TileDetail { zoom: 3, max_tiles: 64 },
+    &tile_selection::TileDetail {
+        min_zoom: 1,
+        max_zoom: 10,
+        eye: camera.eye(),
+        split_ratio: 768.0 / f64::from(camera.focal_length(viewport_height)),
+        max_tiles: 20,
+    },
 )?;
 ```
 
@@ -207,24 +220,25 @@ let requested = tile_selection::select_tiles(
 degrees at world zero, `units_per_degree` scales north/south distances, and
 `elevation_units_per_meter` scales heights. X points east, Y up, and Z south.
 Longitude distances also use the origin latitude's cosine, clamped to 0.01 to
-match `sculptor`. Supply the same mapping used to build scene geometry. The map
-uses the scene projection and rendered terrain and water heights. It logs the
-visible active tile IDs to the browser debug console when the selection changes.
-`elevation_range_m` must bound all ground heights, including negative elevations.
+match `sculptor`. Supply the same mapping used to build scene geometry.
+`elevation_range_m` must bound all ground heights, including negative elevations;
+the app uses Earth's full range, since tiles are selected before their heights are known.
+The app logs its active tile IDs to the browser debug console when they change.
 
-Selection traverses coarse tiles and rejects their height envelopes against the
-camera frustum, using WebGPU's zero-to-one depth range. It handles tilted and
+Selection starts from the world tile and rejects height envelopes outside the
+camera frustum, using WebGPU's zero-to-one depth range. It repeatedly splits the tile
+that looks largest until every tile is narrower than `split_ratio` times its distance
+from `eye`. Nearby tiles are therefore finer than distant ones. It handles tilted and
 horizon views without requiring viewport corners to hit the ground. Coverage
 is conservative: extra tiles may survive, and no occlusion testing is performed.
-Output is deterministic, with no duplicates. Exceeding `max_tiles` returns
-`BudgetExceeded` instead of partial coverage. Invalid matrices, map frames,
-zooms, and zero budgets return errors.
+Output is deterministic, nearest first, without overlaps. Reaching `max_tiles` leaves
+tiles coarser; it returns `BudgetExceeded` only if `min_zoom` cannot be covered.
+Invalid matrices, map frames, zooms, and zero budgets return errors.
 
 The selector supports XYZ zooms 0–31; callers must restrict zoom to their source's
 supported range before passing addresses to `TileSource::fetch_tile`. It selects
 the canonical world only, with no repeated worlds across the dateline or coverage
-outside Web Mercator's latitude limits. Automatic detail selection, asynchronous
-loading coordination, and selection-driven loading remain separate work.
+outside Web Mercator's latitude limits.
 
 Sources: [OpenFreeMap](https://openfreemap.org/), using the
 [OpenMapTiles schema](https://openmaptiles.org/schema/) and

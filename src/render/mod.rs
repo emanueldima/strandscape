@@ -193,6 +193,10 @@ impl Renderer {
         }
     }
 
+    pub(crate) fn retain_meshes(&mut self) {
+        self.gpu.retain_meshes();
+    }
+
     pub(crate) fn clear_meshes(&mut self) {
         self.gpu.clear_meshes();
     }

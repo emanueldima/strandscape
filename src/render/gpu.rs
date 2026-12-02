@@ -301,8 +301,22 @@ impl Gpu {
         index
     }
 
+    // Free buffers of meshes that only this cache still holds.
+    pub(super) fn retain_meshes(&mut self) {
+        self.meshes.retain(|(mesh, buffer)| {
+            let used = Rc::strong_count(mesh) > 1;
+            if !used {
+                // Browsers otherwise keep the memory until garbage collection.
+                buffer.destroy();
+            }
+            used
+        });
+    }
+
     pub(super) fn clear_meshes(&mut self) {
-        self.meshes.clear();
+        for (_, buffer) in self.meshes.drain(..) {
+            buffer.destroy();
+        }
     }
 
     pub(super) fn resize(&mut self, viewport: Viewport) {

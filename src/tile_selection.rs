@@ -3,8 +3,7 @@ mod tests;
 
 use {
     crate::tiles::TileInfo,
-    glam::{DMat4, DVec3, DVec4, Mat4},
-    std::f64::consts::PI,
+    glam::{DMat4, DVec3, DVec4, Mat4, Vec3},
     thiserror::Error,
 };
 
@@ -19,7 +18,13 @@ pub(crate) struct MapFrame {
 }
 
 pub(crate) struct TileDetail {
-    pub(crate) zoom: u8,
+    /// Every selected tile lies within these zooms.
+    pub(crate) min_zoom: u8,
+    pub(crate) max_zoom: u8,
+    /// Camera position in world units.
+    pub(crate) eye: Vec3,
+    /// Tiles wider than this share of their distance from the eye are split.
+    pub(crate) split_ratio: f64,
     pub(crate) max_tiles: usize,
 }
 
@@ -36,6 +41,8 @@ pub(crate) enum SelectError {
 }
 
 /// Selects conservative canonical XYZ coverage with WebGPU's zero-to-one depth.
+/// Tiles never overlap, get coarser with distance, and come nearest first.
+/// A spent budget leaves tiles coarser; only missing the minimum zoom is an error.
 pub(crate) fn select_tiles(
     clip_from_world: Mat4,
     map: &MapFrame,
@@ -45,7 +52,13 @@ pub(crate) fn select_tiles(
     if !view.is_finite() || view.determinant() == 0.0 {
         return Err(SelectError::InvalidView);
     }
-    if detail.zoom > MAX_ZOOM || detail.max_tiles == 0 {
+    if detail.min_zoom > detail.max_zoom
+        || detail.max_zoom > MAX_ZOOM
+        || detail.max_tiles == 0
+        || !detail.eye.is_finite()
+        || detail.split_ratio.is_nan()
+        || detail.split_ratio <= 0.0
+    {
         return Err(SelectError::InvalidDetail);
     }
     if !map.origin.iter().all(|value| value.is_finite())
@@ -88,52 +101,84 @@ pub(crate) fn select_tiles(
         clip_from_geo.row(2),
         clip_from_geo.row(3) - clip_from_geo.row(2),
     ];
-    let mut pending = vec![TileInfo {
+    // Reject only when the entire height envelope lies outside one plane.
+    let visible = |info: TileInfo| {
+        let [west, south, east, north] = info.bounds();
+        let minimum = DVec3::new(west, south, map.elevation_range_m[0]);
+        let maximum = DVec3::new(east, north, map.elevation_range_m[1]);
+        planes.iter().all(|plane| {
+            let corner = DVec3::select(plane.truncate().cmpge(DVec3::ZERO), maximum, minimum);
+            let terms = *plane * corner.extend(1.0);
+            terms.element_sum() >= -CLIP_TOLERANCE * terms.abs().element_sum()
+        })
+    };
+    // Compare a tile's width with the distance from the eye to its nearest sea-level point.
+    let eye = detail.eye.as_dvec3();
+    let measure = |info: TileInfo| {
+        let [west, south, east, north] = info.bounds();
+        let x = [west, east].map(|value| (value - map.origin[0]) * longitude_scale);
+        let z = [north, south].map(|value| (map.origin[1] - value) * map.units_per_degree);
+        let nearest = DVec3::new(eye.x.clamp(x[0], x[1]), 0.0, eye.z.clamp(z[0], z[1]));
+        let distance = eye.distance(nearest).max(f64::MIN_POSITIVE);
+        Candidate {
+            info,
+            distance,
+            ratio: (x[1] - x[0]) / distance,
+        }
+    };
+
+    // Split the tile that looks largest until all are fine enough or the budget is spent.
+    let world = TileInfo {
         zoom: 0,
         x: 0,
         y: 0,
-    }];
-    let mut selected = Vec::new();
-    while let Some(info) = pending.pop() {
-        let width = f64::from(1_u32 << info.zoom);
-        let longitude = [info.x, info.x + 1].map(|x| (f64::from(x) / width - 0.5) * LONGITUDE_SPAN);
-        let latitude = [info.y, info.y + 1].map(|y| {
-            (PI * (1.0 - 2.0 * f64::from(y) / width))
-                .sinh()
-                .atan()
-                .to_degrees()
-        });
-        let minimum = DVec3::new(longitude[0], latitude[1], map.elevation_range_m[0]);
-        let maximum = DVec3::new(longitude[1], latitude[0], map.elevation_range_m[1]);
-
-        // Reject only when the entire height envelope lies outside one plane.
-        if planes.iter().any(|plane| {
-            let corner = DVec3::select(plane.truncate().cmpge(DVec3::ZERO), maximum, minimum);
-            let terms = *plane * corner.extend(1.0);
-            terms.element_sum() < -CLIP_TOLERANCE * terms.abs().element_sum()
-        }) {
-            continue;
-        }
-        if info.zoom == detail.zoom {
-            if selected.len() == detail.max_tiles {
+    };
+    let mut selected: Vec<_> = [world]
+        .into_iter()
+        .filter(|&info| visible(info))
+        .map(measure)
+        .collect();
+    loop {
+        let largest = selected
+            .iter()
+            .enumerate()
+            .filter(|(_, tile)| {
+                tile.info.zoom < detail.min_zoom
+                    || (tile.info.zoom < detail.max_zoom && tile.ratio > detail.split_ratio)
+            })
+            // Reach the minimum zoom everywhere before spending tiles on detail.
+            .max_by(|(_, a), (_, b)| {
+                let required = |tile: &Candidate| tile.info.zoom < detail.min_zoom;
+                required(a)
+                    .cmp(&required(b))
+                    .then(a.ratio.total_cmp(&b.ratio))
+            });
+        let Some((index, tile)) = largest else {
+            break;
+        };
+        let children: Vec<_> = tile
+            .info
+            .children()
+            .into_iter()
+            .filter(|&info| visible(info))
+            .map(measure)
+            .collect();
+        if selected.len() - 1 + children.len() > detail.max_tiles {
+            if tile.info.zoom < detail.min_zoom {
                 return Err(SelectError::BudgetExceeded);
             }
-            selected.push(info);
-            continue;
+            break;
         }
-
-        // Visit northwest first without enumerating every tile at the target zoom.
-        for y in (0..2).rev() {
-            for x in (0..2).rev() {
-                pending.push(TileInfo {
-                    zoom: info.zoom + 1,
-                    x: info.x * 2 + x,
-                    y: info.y * 2 + y,
-                });
-            }
-        }
+        selected.splice(index..=index, children);
     }
-    Ok(selected)
+    selected.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+    Ok(selected.into_iter().map(|tile| tile.info).collect())
+}
+
+struct Candidate {
+    info: TileInfo,
+    distance: f64,
+    ratio: f64,
 }
 
 const MAX_ZOOM: u8 = 31;

@@ -27,7 +27,8 @@ pub(crate) struct App {
     settings: config::Config,
     dataset: Dataset,
     geography: Vec<geography::TileData>,
-    initial_distance: f32,
+    // Always loaded, for coarse coverage and off-screen ground heights.
+    world: Vec<geography::TileData>,
     tiles: Rc<RefCell<TileStore>>,
     mesh_cache: sculptor::MeshCache,
     next_tile: Option<TileInfo>,
@@ -40,10 +41,17 @@ pub(crate) struct App {
 }
 
 struct TileStore {
-    loaded: BTreeMap<TileInfo, geography::TileData>,
+    loaded: BTreeMap<TileInfo, LoadedTile>,
+    // Counts draws, to find the least recently used tiles.
+    frame: u64,
     #[cfg(target_arch = "wasm32")]
     loader: Option<geography::TileLoader>,
     failed: Vec<TileInfo>,
+}
+
+struct LoadedTile {
+    data: geography::TileData,
+    used: u64,
 }
 
 #[derive(Debug, Error)]
@@ -114,6 +122,7 @@ impl App {
                 viewport: size,
                 timeline_offset: 0.0,
                 debug: Debug::Shown,
+                fallback: &[],
             },
         )?;
         let renderer = Renderer::new(
@@ -130,14 +139,19 @@ impl App {
                 settings,
                 dataset,
                 tiles: Rc::new(RefCell::new(TileStore {
-                    loaded: geography.iter().map(|t| (t.id, t.clone())).collect(),
+                    loaded: geography
+                        .iter()
+                        .cloned()
+                        .map(|data| (data.id, LoadedTile { data, used: 0 }))
+                        .collect(),
+                    frame: 0,
                     loader: Some(loader),
                     failed: Vec::new(),
                 })),
+                world: geography.clone(),
                 geography,
                 mesh_cache,
                 next_tile: None,
-                initial_distance: output.scene.camera.distance(),
                 output,
                 renderer,
                 viewport: size,
@@ -173,26 +187,11 @@ impl App {
     }
 
     pub(crate) fn draw(&mut self) -> Result<bool, AppError> {
-        let parents = if self.output.scene.camera.distance() * DETAIL_SCALE <= self.initial_distance
-        {
-            self.select_tiles(WORLD_ZOOM)?
-        } else {
-            Vec::new()
-        };
-        let (active, next) = self.tiles.borrow().plan(&parents);
-        self.next_tile = next;
-        let Some(active) = active else {
-            self.triangles = self.renderer.draw(&mut self.output.scene)?;
-            return Ok(false);
-        };
-        // Stage at most one tile per frame while the previous set remains interactive.
-        if let Some(id) = active.iter().find(|id| !self.mesh_cache.contains_key(id)) {
-            self.triangles = self.renderer.draw(&mut self.output.scene)?;
-            let tile = sculptor::TileMeshes::build(&self.tiles.borrow().loaded[id], &self.settings);
-            self.renderer.prepare_meshes(&tile.meshes);
-            self.mesh_cache.insert(*id, tile);
-            return Ok(true);
-        }
+        let wanted = self.select_tiles()?;
+        let Plan { active, needed } = self.tiles.borrow().plan(&wanted, |id| {
+            // World tiles stay loaded; sculptor builds their meshes on demand.
+            id.zoom == WORLD_ZOOM || self.mesh_cache.contains_key(&id)
+        });
         if !self
             .geography
             .iter()
@@ -201,7 +200,7 @@ impl App {
         {
             let geography = active
                 .iter()
-                .map(|id| self.tiles.borrow().loaded[id].clone())
+                .map(|id| self.tiles.borrow().loaded[id].data.clone())
                 .collect();
             let previous = std::mem::replace(&mut self.geography, geography);
             if let Err(error) = self.rebuild(self.output.timeline.offset) {
@@ -210,22 +209,41 @@ impl App {
             }
         }
         self.triangles = self.renderer.draw(&mut self.output.scene)?;
-        Ok(false)
+
+        // Free tiles unused for longest, with their meshes and GPU buffers.
+        let keep: Vec<_> = active.iter().chain(&needed).copied().collect();
+        let evicted = self.tiles.borrow_mut().evict(&keep);
+        for id in &evicted {
+            self.mesh_cache.remove(id);
+        }
+        if !evicted.is_empty() {
+            self.renderer.retain_meshes();
+        }
+
+        let tiles = self.tiles.borrow();
+        self.next_tile = needed
+            .iter()
+            .copied()
+            .find(|id| !tiles.loaded.contains_key(id) && !tiles.failed.contains(id));
+        // Stage at most one loaded tile per frame while the current ones remain interactive.
+        let Some((id, tile)) = needed
+            .iter()
+            .filter(|id| !self.mesh_cache.contains_key(id))
+            .find_map(|id| tiles.loaded.get_key_value(id))
+        else {
+            return Ok(false);
+        };
+        let meshes = sculptor::TileMeshes::build(&tile.data, &self.settings);
+        self.renderer.prepare_meshes(&meshes.meshes);
+        self.mesh_cache.insert(*id, meshes);
+        Ok(true)
     }
 
-    pub(crate) fn visible_tiles(&self) -> Result<Vec<String>, SelectError> {
-        let mut visible = Vec::new();
-        for zoom in WORLD_ZOOM..=WORLD_ZOOM + 1 {
-            if !self.geography.iter().any(|tile| tile.id.zoom == zoom) {
-                continue;
-            }
-            for id in self.select_tiles(zoom)? {
-                if self.geography.iter().any(|tile| tile.id == id) {
-                    visible.push(format!("{}/{}/{}", id.zoom, id.x, id.y));
-                }
-            }
-        }
-        Ok(visible)
+    pub(crate) fn active_tiles(&self) -> Vec<String> {
+        self.geography
+            .iter()
+            .map(|tile| format!("{}/{}/{}", tile.id.zoom, tile.id.x, tile.id.y))
+            .collect()
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -241,8 +259,9 @@ impl App {
             let mut store = tiles.borrow_mut();
             store.loader = Some(loader);
             match result {
-                Ok(tile) => {
-                    store.loaded.insert(id, tile);
+                Ok(data) => {
+                    let used = store.frame;
+                    store.loaded.insert(id, LoadedTile { data, used });
                     Ok(())
                 }
                 Err(error) => {
@@ -257,22 +276,24 @@ impl App {
         self.tiles.borrow_mut().failed.clear();
     }
 
-    fn select_tiles(&self, zoom: u8) -> Result<Vec<TileInfo>, SelectError> {
+    // Choose the tiles that would show this view at full detail.
+    fn select_tiles(&self) -> Result<Vec<TileInfo>, SelectError> {
         let Some(frame) = &self.output.map_frame else {
             return Ok(Vec::new());
         };
-        let clip = self
-            .output
-            .scene
-            .camera
+        let camera = &self.output.scene.camera;
+        let clip = camera
             .clip_from_world(self.viewport.x / self.viewport.y)
             .ok_or(SelectError::InvalidView)?;
         tile_selection::select_tiles(
             clip,
             frame,
             &TileDetail {
-                zoom,
-                max_tiles: 1 << (2 * zoom),
+                min_zoom: WORLD_ZOOM,
+                max_zoom: MAX_ZOOM,
+                eye: camera.eye(),
+                split_ratio: f64::from(MAX_TILE_PX / camera.focal_length(self.viewport.y)),
+                max_tiles: MAX_VISIBLE_TILES,
             },
         )
     }
@@ -365,6 +386,7 @@ impl App {
                 viewport: self.viewport,
                 timeline_offset,
                 debug: self.debug,
+                fallback: &self.world,
             },
         )?;
         // Resize, selection, and timeline scrolling preserve the user's camera.
@@ -377,43 +399,102 @@ impl App {
 }
 
 impl TileStore {
-    fn plan(&self, visible_parents: &[TileInfo]) -> (Option<Vec<TileInfo>>, Option<TileInfo>) {
+    // Cover the wanted tiles with ready ones, sharpening each area once it is complete.
+    fn plan(&self, wanted: &[TileInfo], ready: impl Fn(TileInfo) -> bool) -> Plan {
         let mut active = Vec::new();
-        let mut next = None;
-        let mut ready = true;
         for y in 0..1 << WORLD_ZOOM {
             for x in 0..1 << WORLD_ZOOM {
-                let parent = TileInfo {
+                let root = TileInfo {
                     zoom: WORLD_ZOOM,
                     x,
                     y,
                 };
-                if visible_parents.contains(&parent) {
-                    let children = [0, 1, 2, 3].map(|i| TileInfo {
-                        zoom: parent.zoom + 1,
-                        x: x * 2 + i % 2,
-                        y: y * 2 + i / 2,
-                    });
-                    if children.iter().all(|id| self.loaded.contains_key(id)) {
-                        active.extend(children);
-                        continue;
-                    }
-                    ready = false;
-                    if next.is_none() {
-                        next = children
-                            .into_iter()
-                            .find(|id| !self.loaded.contains_key(id) && !self.failed.contains(id));
-                    }
-                }
-                active.push(parent);
+                active.extend(cover(root, wanted, &ready).into_iter().flatten());
             }
         }
-        (ready.then_some(active), next)
+
+        // After a long jump, load a few coarse tiles first as a quick preview.
+        let mut needed = Vec::new();
+        for id in wanted {
+            let zoom = id.zoom.saturating_sub(PREVIEW_LEVELS).max(WORLD_ZOOM);
+            let preview = id.ancestor(zoom);
+            if !needed.contains(&preview) && !(zoom..=id.zoom).any(|z| ready(id.ancestor(z))) {
+                needed.push(preview);
+            }
+        }
+        for id in wanted {
+            if !needed.contains(id) {
+                needed.push(*id);
+            }
+        }
+        Plan { active, needed }
+    }
+
+    // Drop the least recently used tiles over the limit, sparing `keep` and the world tiles.
+    fn evict(&mut self, keep: &[TileInfo]) -> Vec<TileInfo> {
+        self.frame += 1;
+        for id in keep {
+            if let Some(tile) = self.loaded.get_mut(id) {
+                tile.used = self.frame;
+            }
+        }
+        let mut unused: Vec<_> = self
+            .loaded
+            .iter()
+            .filter(|(id, tile)| id.zoom > WORLD_ZOOM && tile.used < self.frame)
+            .map(|(id, tile)| (tile.used, *id))
+            .collect();
+        unused.sort();
+        unused.truncate(self.loaded.len().saturating_sub(MAX_LOADED_TILES));
+        for (_, id) in &unused {
+            self.loaded.remove(id);
+        }
+        unused.into_iter().map(|(_, id)| id).collect()
     }
 }
 
-const DETAIL_SCALE: f32 = 2.0;
+struct Plan {
+    // Ready, non-overlapping tiles to draw now.
+    active: Vec<TileInfo>,
+    // Tiles to load and prepare, most urgent first.
+    needed: Vec<TileInfo>,
+}
+
+// Cover the wanted tiles inside `tile`, or return None until enough of them are ready.
+// Example: 3/4/2 gives way to its children once every wanted one is ready.
+fn cover(
+    tile: TileInfo,
+    wanted: &[TileInfo],
+    ready: &impl Fn(TileInfo) -> bool,
+) -> Option<Vec<TileInfo>> {
+    if !wanted
+        .iter()
+        .any(|id| id.zoom >= tile.zoom && id.ancestor(tile.zoom) == tile)
+    {
+        return Some(Vec::new());
+    }
+    if !wanted.contains(&tile) {
+        let children: Option<Vec<_>> = tile
+            .children()
+            .into_iter()
+            .map(|child| cover(child, wanted, ready))
+            .collect();
+        if let Some(children) = children {
+            return Some(children.concat());
+        }
+    }
+    ready(tile).then(|| vec![tile])
+}
+
 const WORLD_ZOOM: u8 = 1;
+// Place coordinates are accurate to about 1 km; finer tiles would add nothing.
+const MAX_ZOOM: u8 = 10;
+const PREVIEW_LEVELS: u8 = 2;
+// Split tiles wider than this on screen, in CSS pixels.
+const MAX_TILE_PX: f32 = 768.0;
+const MAX_VISIBLE_TILES: usize = 20;
+// Each tile takes 12–19 MB of GPU memory and slightly more in Wasm.
+const MAX_LOADED_TILES: usize = 36;
 const FONT: FontId = FontId(0);
 
 struct SceneConfig<'a> {
@@ -423,6 +504,7 @@ struct SceneConfig<'a> {
     viewport: Vec2,
     timeline_offset: f32,
     debug: Debug,
+    fallback: &'a [geography::TileData],
 }
 
 // Assemble independent inputs here so composer only handles event semantics.
@@ -441,6 +523,7 @@ fn build_scene(
             viewport: config.viewport,
             timeline_offset: config.timeline_offset,
             debug: config.debug,
+            fallback: config.fallback,
         },
     )?)
 }
@@ -456,50 +539,81 @@ mod tests {
     };
 
     #[test]
-    fn swaps_ready_visible_tiles() {
-        let mut store = TileStore {
-            loaded: BTreeMap::new(),
-            #[cfg(target_arch = "wasm32")]
-            source: None,
-            failed: Vec::new(),
+    fn sharpens_completed_areas() {
+        let store = store();
+        let tile = |zoom, x, y| TileInfo { zoom, x, y };
+        let root = tile(1, 1, 0);
+
+        // With nothing ready, the world tile covers its wanted descendants.
+        let wanted = [tile(3, 4, 2), tile(3, 5, 2), tile(3, 6, 2)];
+        let world = |id: TileInfo| id.zoom == WORLD_ZOOM;
+        let plan = store.plan(&wanted, world);
+        assert_eq!(plan.active, [root]);
+        assert_eq!(plan.needed, wanted);
+
+        // Coarse and fine areas must not overlap, so a partial set changes nothing.
+        let ready = |id| world(id) || id == wanted[0] || id == wanted[1];
+        assert_eq!(store.plan(&wanted, ready).active, [root]);
+        // The missing tile's ready parent completes the set.
+        let ready = |id| ready(id) || id == tile(2, 3, 1);
+        assert_eq!(
+            store.plan(&wanted, ready).active,
+            [wanted[0], wanted[1], tile(2, 3, 1)]
+        );
+        let ready = |id| world(id) || wanted.contains(&id);
+        assert_eq!(store.plan(&wanted, ready).active, wanted);
+
+        // Nothing is drawn outside the view.
+        assert!(store.plan(&[], ready).active.is_empty());
+    }
+
+    #[test]
+    fn previews_long_jumps() {
+        let store = store();
+        let tile = |zoom, x, y| TileInfo { zoom, x, y };
+        let wanted = [tile(8, 133, 90), tile(8, 134, 90)];
+        let preview = tile(6, 33, 22);
+        let world = |id: TileInfo| id.zoom == WORLD_ZOOM;
+        let plan = store.plan(&wanted, world);
+        assert_eq!(plan.needed, [preview, wanted[0], wanted[1]]);
+
+        // A ready preview is drawn and no longer requested.
+        let plan = store.plan(&wanted, |id| world(id) || id == preview);
+        assert_eq!(plan.active, [preview]);
+        assert_eq!(plan.needed, wanted);
+    }
+
+    #[test]
+    fn evicts_least_recently_used() {
+        let mut store = store();
+        let tile = |x| TileInfo { zoom: 9, x, y: 0 };
+        let world = TileInfo {
+            zoom: WORLD_ZOOM,
+            x: 0,
+            y: 0,
         };
-        let (world, next) = store.plan(&[]);
-        let world = world.unwrap();
-        assert_eq!(world.len(), 4);
-        assert!(next.is_none());
-        let parent = world[1];
-        for i in 0..4 {
-            let (active, next) = store.plan(&[parent]);
-            assert!(active.is_none());
-            let id = next.unwrap();
-            assert_eq!(
-                id,
-                TileInfo {
-                    zoom: 2,
-                    x: parent.x * 2 + i % 2,
-                    y: parent.y * 2 + i / 2
-                }
-            );
-            store.failed.push(id);
-            let (fallback, retry) = store.plan(&[parent]);
-            assert!(fallback.is_none());
-            assert_ne!(retry, Some(id));
-            store.failed.clear();
-            let mut tile = geography::fixture(&[], &[]);
-            tile.id = id;
-            store.loaded.insert(id, tile);
+        let ids: Vec<_> = (0..MAX_LOADED_TILES as u32).map(tile).collect();
+        for id in ids.iter().chain([&world]) {
+            let mut data = geography::fixture(&[], &[]);
+            data.id = *id;
+            store.loaded.insert(*id, LoadedTile { data, used: 0 });
         }
-        // A complete family must wait for the other visible families.
-        assert!(store.plan(&[parent, world[0]]).0.is_none());
-        // A late completion after zoom-out or pan only warms the cache.
-        assert_eq!(store.plan(&[]), (Some(world.clone()), None));
-        assert!(store.plan(&[world[0]]).0.is_none());
-        let (active, next) = store.plan(&[parent]);
-        assert!(next.is_none());
-        let active = active.unwrap();
-        assert_eq!(active.len(), 7);
-        assert!(!active.contains(&parent));
-        assert!(store.loaded.keys().all(|id| active.contains(id)));
+
+        // One tile over the limit: the only one left out goes, and the world tile stays.
+        assert_eq!(store.evict(&ids[1..]), [ids[0]]);
+        assert!(store.loaded.contains_key(&world));
+        assert!(store.evict(&ids[2..]).is_empty());
+
+        // Tiles in use are kept even over the limit.
+        let id = tile(1000);
+        let mut data = geography::fixture(&[], &[]);
+        data.id = id;
+        let used = store.frame;
+        store.loaded.insert(id, LoadedTile { data, used });
+        let mut keep = ids[1..].to_vec();
+        keep.push(id);
+        assert!(store.evict(&keep).is_empty());
+        assert_eq!(store.evict(&keep[1..]), [ids[1]]);
     }
 
     #[test]
@@ -522,6 +636,7 @@ mod tests {
                     viewport: Vec2::new(800.0, 600.0),
                     timeline_offset: 0.0,
                     debug: Debug::Hidden,
+                    fallback: &[],
                 },
             )
             .unwrap();
@@ -556,6 +671,7 @@ mod tests {
                     viewport: Vec2::new(800.0, 600.0),
                     timeline_offset: 0.0,
                     debug: Debug::Hidden,
+                    fallback: &[],
                 },
             )
             .unwrap();
@@ -602,6 +718,7 @@ mod tests {
                 viewport: Vec2::new(1280.0, 800.0),
                 timeline_offset: 0.0,
                 debug: Debug::Hidden,
+                fallback: &[],
             },
         )
         .unwrap();
@@ -660,6 +777,7 @@ mod tests {
                 viewport: Vec2::new(800.0, 500.0),
                 timeline_offset: 0.0,
                 debug: Debug::Hidden,
+                fallback: &[],
             },
         )
         .unwrap();
@@ -718,6 +836,7 @@ mod tests {
                     viewport: Vec2::new(800.0, 500.0),
                     timeline_offset: 50.0,
                     debug: Debug::Hidden,
+                    fallback: &[],
                 },
             )
             .unwrap()
@@ -780,6 +899,7 @@ mod tests {
                 viewport: Vec2::new(800.0, 500.0),
                 timeline_offset: 0.0,
                 debug: Debug::Hidden,
+                fallback: &[],
             },
         )
         .unwrap();
@@ -820,6 +940,7 @@ mod tests {
                     viewport,
                     timeline_offset: 0.0,
                     debug: Debug::Hidden,
+                    fallback: &[],
                 },
             )
             .unwrap();
@@ -866,6 +987,7 @@ mod tests {
                 viewport: Vec2::new(800.0, 500.0),
                 timeline_offset: 0.0,
                 debug: Debug::Hidden,
+                fallback: &[],
             },
         )
         .unwrap();
@@ -944,6 +1066,7 @@ mod tests {
                 viewport,
                 timeline_offset: 0.0,
                 debug: Debug::Hidden,
+                fallback: &[],
             },
         )
         .unwrap();
@@ -1024,6 +1147,7 @@ mod tests {
                     viewport: Vec2::new(320.0, 500.0),
                     timeline_offset: offset,
                     debug: Debug::Hidden,
+                    fallback: &[],
                 },
             )
             .unwrap();
@@ -1091,6 +1215,7 @@ mod tests {
                     viewport,
                     timeline_offset: 0.0,
                     debug: Debug::Hidden,
+                    fallback: &[],
                 },
             )
             .unwrap();
@@ -1286,6 +1411,7 @@ mod tests {
                 viewport,
                 timeline_offset: 0.0,
                 debug: Debug::Hidden,
+                fallback: &[],
             };
             let first =
                 build_scene(&mut sculptor::MeshCache::new(), &composition, &config).unwrap();
@@ -1368,6 +1494,16 @@ mod tests {
             assert!(!first.bindings.contains_key(&hit.item));
             assert!(matches!(&first.scene.items[hit.item], Item::Plane(plane)
                 if plane.transform.space == Space::Hud));
+        }
+    }
+
+    fn store() -> TileStore {
+        TileStore {
+            loaded: BTreeMap::new(),
+            frame: 0,
+            #[cfg(target_arch = "wasm32")]
+            loader: None,
+            failed: Vec::new(),
         }
     }
 

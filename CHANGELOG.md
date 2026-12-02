@@ -2,6 +2,9 @@
 
 ## 2026-12-02
 
+- Request: zoom past level 2, choosing tile levels from the camera and freeing unused tiles.
+- `select_tiles` now returns mixed zooms, finer near the camera, within a tile budget. `TileStore::plan` covers them with ready tiles and lists what to load; areas sharpen one by one instead of waiting for the whole view, replacing the 2026-12-01 rule. `TileStore::evict` and `Renderer::retain_meshes` free the least recently used tiles. The camera reaches level 10 (`MIN_DISTANCE` 0.02) and computes rays without inverting the projection. The worker meshes only the water layer. Water offsets scale with tile size. Added selection, planning, preview, and eviction tests.
+
 - Request: draw heights at their real scale with unchanged colors, and keep events in view when zooming in.
 - Sculptor derives the terrain scale from the map; `layout.map.terrain.elevation_scale` became `shading_scale` and affects lighting only. Spheres and tubes carry the part of their height that follows `Camera::lift_scale`, applied when drawing and picking. Panning now slides along the ground instead of the view plane, the near plane follows the zoom, and water sits closer to its terrain. Added failing-then-passing scale, event-visibility, and panning tests; a golden test pins the shaded colors.
 

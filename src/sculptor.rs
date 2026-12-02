@@ -31,7 +31,8 @@ pub(crate) type MeshCache = BTreeMap<TileInfo, TileMeshes>;
 
 pub(crate) struct TileMeshes {
     pub(crate) meshes: Vec<Rc<Mesh>>,
-    height_range: [f32; 2],
+    // Highest drawn point in world units.
+    peak: f32,
 }
 
 pub(crate) struct Timeline {
@@ -51,6 +52,8 @@ pub(crate) struct Config<'a> {
     pub(crate) viewport: Vec2,
     pub(crate) timeline_offset: f32,
     pub(crate) debug: Debug,
+    // Undrawn tiles supplying ground heights outside the drawn ones.
+    pub(crate) fallback: &'a [TileData],
 }
 
 // Tile outlines and IDs drawn over the map.
@@ -103,7 +106,7 @@ pub(crate) fn build(
         None,
     );
     let floor_rotation = Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
-    let mut height_range = [0.0_f32; 2];
+    let mut outlines = Vec::new();
     let projection = if let Some(map) = map {
         let projection = Projection::world(settings);
         let elevation_scale = projection.elevation_scale();
@@ -112,17 +115,17 @@ pub(crate) fn build(
                 .entry(tile.id)
                 .or_insert_with(|| TileMeshes::build(tile, settings));
             items.extend(prepared.meshes.iter().cloned().map(Item::Mesh));
-            height_range[0] = height_range[0].min(prepared.height_range[0]);
-            height_range[1] = height_range[1].max(prepared.height_range[1]);
+            outlines.push((tile.id, prepared.peak));
         }
 
         for marker in &composition.places {
             let elevation = map
                 .iter()
+                .chain(config.fallback)
                 .find_map(|tile| tile.terrain.height([marker.longitude, marker.latitude]))
                 .ok_or(BuildError::MissingGround)?;
             let point = projection.project(marker.latitude, marker.longitude)
-                + Vec3::Y * (elevation as f32 * elevation_scale + SURFACE_OFFSET);
+                + Vec3::Y * (elevation as f32 * elevation_scale);
             let color = if marker.emphasis == Emphasis::Selected {
                 colors.accent.linear
             } else {
@@ -188,6 +191,7 @@ pub(crate) fn build(
         };
         let elevation = map
             .iter()
+            .chain(config.fallback)
             .find_map(|tile| tile.terrain.height([place.longitude, place.latitude]))
             .ok_or(BuildError::MissingGround)?;
         let ground = projection.project(place.latitude, place.longitude)
@@ -375,11 +379,11 @@ pub(crate) fn build(
         );
     }
 
-    if let (Debug::Shown, Some(map), Some(projection)) = (config.debug, map, &projection) {
-        // Flat outlines above the highest terrain stay visible without draping.
-        let height = Vec3::Y * (height_range[1] + SURFACE_OFFSET);
-        for tile in map {
-            outline_tile(&mut items, tile.id, projection, height, config);
+    if let (Debug::Shown, Some(projection)) = (config.debug, &projection) {
+        // Flat outlines above each tile's highest point stay visible without draping.
+        for (id, peak) in outlines {
+            let height = Vec3::Y * (peak + projection.water_offset(id));
+            outline_tile(&mut items, id, projection, height, config);
         }
     }
 
@@ -415,14 +419,12 @@ pub(crate) fn build(
     });
 
     Ok(Output {
-        map_frame: projection.map(|p| {
-            let elevation_scale = f64::from(p.elevation_scale());
-            MapFrame {
-                origin: [0.0, 0.0],
-                units_per_degree: p.scale,
-                elevation_units_per_meter: elevation_scale,
-                elevation_range_m: height_range.map(|height| f64::from(height) / elevation_scale),
-            }
+        map_frame: projection.map(|p| MapFrame {
+            origin: [0.0, 0.0],
+            units_per_degree: p.scale,
+            elevation_units_per_meter: f64::from(p.elevation_scale()),
+            // Tiles must be selectable before their own heights are known.
+            elevation_range_m: EARTH_ELEVATION_M,
         }),
         scene: Scene::new(SceneConfig { camera, items }),
         bindings,
@@ -440,13 +442,14 @@ impl TileMeshes {
         let colors = &settings.theme.colors;
         let projection = Projection::world(settings);
         let elevation_scale = projection.elevation_scale();
+        let water_offset = projection.water_offset(tile.id);
         let shading_scale = layout.map.terrain.shading_scale;
         let light = Vec3::new(-1.0, 2.0, -1.0).normalize();
-        let mut height_range = [0.0_f32; 2];
+        let mut peak = 0.0_f32;
         let mut land = Vec::new();
         let mut water = Vec::new();
         let meshes = std::iter::once((&tile.terrain.mesh, LAND_OFFSET))
-            .chain(tile.water.iter().map(|mesh| (mesh.as_ref(), LAKE_OFFSET)));
+            .chain(tile.water.iter().map(|mesh| (mesh.as_ref(), water_offset)));
         for (mesh, height) in meshes {
             let (faces, color) = if height == LAND_OFFSET {
                 (&mut land, colors.land.linear)
@@ -460,10 +463,8 @@ impl TileMeshes {
                     projection.project(latitude, longitude)
                         + Vec3::Y * (elevation as f32 * elevation_scale + height)
                 });
-                // Bound the rendered surface, including the offset of draped water.
                 for point in points {
-                    height_range[0] = height_range[0].min(point.y);
-                    height_range[1] = height_range[1].max(point.y);
+                    peak = peak.max(point.y);
                 }
                 // Shade from exaggerated relief; true slopes are too gentle to see.
                 let [a, b, c] = triangle.map(|[longitude, latitude, elevation]| {
@@ -516,10 +517,7 @@ impl TileMeshes {
             .filter(|faces| !faces.is_empty())
             .map(|triangles| Rc::new(Mesh::new(triangles)))
             .collect();
-        Self {
-            meshes,
-            height_range,
-        }
+        Self { meshes, peak }
     }
 }
 
@@ -546,6 +544,12 @@ impl Projection {
     // World units per meter, matching the map's north/south scale.
     fn elevation_scale(&self) -> f32 {
         (self.scale / METERS_PER_DEGREE) as f32
+    }
+
+    // Lift water just enough for depth testing, in proportion to the tile's drawn size.
+    fn water_offset(&self, id: TileInfo) -> f32 {
+        let [west, _, east, _] = id.bounds();
+        ((east - west) * self.scale) as f32 * WATER_OFFSET_RATIO
     }
 }
 
@@ -595,10 +599,11 @@ const MIN_TIME_SPAN: f64 = 1.0;
 const METERS_PER_DEGREE: f64 = 111_195.0;
 // Near plane as a share of the camera distance.
 const NEAR_RATIO: f32 = 0.05;
-// World units; just enough depth separation to draw water over its terrain.
 const LAND_OFFSET: f32 = 0.0;
-const LAKE_OFFSET: f32 = 0.0005;
-const SURFACE_OFFSET: f32 = 0.001;
+// Share of a tile's width, e.g. about 20 m at zoom 10.
+const WATER_OFFSET_RATIO: f32 = 0.0005;
+// From the deepest trench to the highest summit, with a margin.
+const EARTH_ELEVATION_M: [f64; 2] = [-11_500.0, 9_000.0];
 const LAND_TINT_START_M: f32 = 500.0;
 const LAND_TINT_END_M: f32 = 4000.0;
 const LAYOUT_STEPS: usize = 32;
@@ -758,6 +763,7 @@ mod tests {
                     viewport: Vec2::new(800.0, 600.0),
                     timeline_offset: 0.0,
                     debug,
+                    fallback: &[],
                 },
             )
             .unwrap()
@@ -839,6 +845,7 @@ mod tests {
                         viewport: Vec2::new(800.0, 600.0),
                         timeline_offset: 0.0,
                         debug: Debug::Hidden,
+                        fallback: &[],
                     },
                 )
                 .unwrap()
@@ -935,6 +942,7 @@ mod tests {
                 viewport,
                 timeline_offset: 0.0,
                 debug: Debug::Hidden,
+                fallback: &[],
             },
         )
         .unwrap();
@@ -952,7 +960,11 @@ mod tests {
         assert_eq!(fills.len(), 2);
         for (fill, (height, color)) in fills.iter().zip([
             (LAND_OFFSET, colors.land.linear),
-            (LAKE_OFFSET, colors.water.linear),
+            (
+                // The fixture is the world tile.
+                settings.layout.map.width as f32 * WATER_OFFSET_RATIO,
+                colors.water.linear,
+            ),
         ]) {
             assert!(
                 fill.triangles
@@ -1077,6 +1089,7 @@ mod tests {
                 viewport: Vec2::new(800.0, 500.0),
                 timeline_offset: 0.0,
                 debug: Debug::Hidden,
+                fallback: &[],
             },
         )
         .unwrap();
@@ -1157,6 +1170,7 @@ mod tests {
                 viewport: Vec2::new(800.0, 500.0),
                 timeline_offset: 0.0,
                 debug: Debug::Hidden,
+                fallback: &[],
             },
         )
         .unwrap();
@@ -1185,6 +1199,7 @@ mod tests {
                     viewport: Vec2::new(800.0, 500.0),
                     timeline_offset: 0.0,
                     debug: Debug::Hidden,
+                    fallback: &[],
                 }
             ),
             Err(BuildError::MissingGround)
@@ -1217,6 +1232,7 @@ mod tests {
                 viewport: Vec2::new(800.0, 500.0),
                 timeline_offset: 0.0,
                 debug: Debug::Hidden,
+                fallback: &[],
             },
         )
         .unwrap();

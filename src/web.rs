@@ -68,8 +68,8 @@ impl WebApp {
         self.0.retry_tiles();
     }
 
-    pub fn visible_tiles(&self) -> Result<Vec<String>, JsError> {
-        Ok(self.0.visible_tiles()?)
+    pub fn active_tiles(&self) -> Vec<String> {
+        self.0.active_tiles()
     }
 
     pub fn resize(&mut self, width: u32, height: u32, scale_factor: f64) -> Result<(), JsError> {
@@ -109,10 +109,7 @@ pub struct TileWorker(Rc<RefCell<Option<geography::TileSource>>>);
 impl TileWorker {
     #[wasm_bindgen(constructor)]
     pub fn new() -> Result<TileWorker, JsError> {
-        let source = geography::TileSource::new(geography::Config {
-            tile_capacity: 1,
-            ..Default::default()
-        })?;
+        let source = geography::tile_source()?;
         Ok(Self(Rc::new(RefCell::new(Some(source)))))
     }
 

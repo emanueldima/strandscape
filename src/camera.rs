@@ -38,6 +38,15 @@ impl Camera {
         camera
     }
 
+    pub(crate) fn eye(&self) -> Vec3 {
+        self.position
+    }
+
+    // Pixels spanned by an object as wide as its distance from the eye.
+    pub(crate) fn focal_length(&self, viewport_height: f32) -> f32 {
+        viewport_height / (2.0 * (self.vertical_fov * 0.5).tan())
+    }
+
     pub(crate) fn distance(&self) -> f32 {
         self.position.distance(self.focus)
     }
@@ -135,11 +144,13 @@ impl Camera {
             return None;
         }
 
-        let world_from_clip = self.clip_from_world(aspect)?.inverse();
-        let near = world_from_clip.project_point3(point.extend(0.0));
+        // Avoid inverting the projection, which loses precision close to the ground.
+        self.clip_from_world(aspect)?;
+        let slope = (self.vertical_fov * 0.5).tan();
+        let direction = Vec3::new(point.x * slope * aspect, point.y * slope, -1.0);
         Some(Ray {
             origin: self.position,
-            direction: (near - self.position).normalize(),
+            direction: (self.rotation * direction).normalize(),
         })
     }
 
@@ -182,7 +193,8 @@ impl Camera {
     }
 }
 
-const MIN_DISTANCE: f32 = 0.25;
+// About 50 km across the view, matching the finest tiles.
+const MIN_DISTANCE: f32 = 0.02;
 const MAX_DISTANCE: f32 = 50.0;
 // Limits horizontal speed when looking toward the horizon.
 const MIN_PAN_SLOPE: f32 = 0.2;

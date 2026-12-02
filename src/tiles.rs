@@ -65,6 +65,8 @@ pub(crate) enum Geometry<V = [f64; 3]> {
 }
 
 pub(crate) struct Config {
+    // Vector layers to decode into geometry; `None` keeps all of them.
+    pub(crate) layers: Option<Vec<String>>,
     pub(crate) vector_metadata_url: String,
     pub(crate) elevation_url: String,
     pub(crate) tile_capacity: usize,
@@ -112,6 +114,25 @@ impl TileInfo {
             longitude(self.x + 1),
             latitude(self.y),
         ]
+    }
+
+    // The tile covering this one at a coarser or equal zoom, e.g. 4/8/5 at zoom 2 → 2/2/1.
+    pub(crate) fn ancestor(self, zoom: u8) -> Self {
+        let levels = self.zoom - zoom;
+        Self {
+            zoom,
+            x: self.x >> levels,
+            y: self.y >> levels,
+        }
+    }
+
+    // Northwest, northeast, southwest, southeast.
+    pub(crate) fn children(self) -> [Self; 4] {
+        [0, 1, 2, 3].map(|index| Self {
+            zoom: self.zoom + 1,
+            x: self.x * 2 + index % 2,
+            y: self.y * 2 + index / 2,
+        })
     }
 }
 
@@ -174,7 +195,11 @@ impl TileSource {
         }
 
         let bytes = fetch(&tile_url(&metadata.tiles[0], info)).await?;
-        let Prepared { layers, required } = prepare(info, vector::decode(bytes)?)?;
+        let mut decoded = vector::decode(bytes)?;
+        if let Some(names) = &self.config.layers {
+            decoded.retain(|decoded| names.contains(&decoded.layer.name));
+        }
+        let Prepared { layers, required } = prepare(info, decoded)?;
         // Retain cache hits before new downloads can evict this request's grids.
         let mut grids: HashMap<_, _> = required
             .iter()
@@ -198,6 +223,7 @@ impl TileSource {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            layers: None,
             vector_metadata_url: "https://tiles.openfreemap.org/planet".into(),
             elevation_url:
                 "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png".into(),

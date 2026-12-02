@@ -35,7 +35,7 @@ async function run() {
     app.draw();
     showPolygons();
     document.getElementById('debug').hidden = !DEBUG;
-    logVisibleTiles();
+    logActiveTiles();
     status.hidden = true;
 
     const sampleMs = 500;
@@ -50,13 +50,13 @@ async function run() {
       polygons.textContent = `${app.triangles().toLocaleString()} polygons`;
     }
 
-    function logVisibleTiles() {
-      const ids = app.visible_tiles();
+    function logActiveTiles() {
+      const ids = app.active_tiles();
       const list = ids.join(' · ');
       if (list === previousTileIds) return;
 
       previousTileIds = list;
-      console.debug(`Visible tiles (${ids.length})`, list);
+      console.debug(`Active tiles (${ids.length})`, list);
     }
 
     function draw(timestamp) {
@@ -73,7 +73,7 @@ async function run() {
         if (app.draw()) requestDraw();
         measureFrame(timestamp, performance.now() - start);
         showPolygons();
-        logVisibleTiles();
+        logActiveTiles();
         app.fetch_next_tile()?.then(requestDraw, error => {
           console.warn('Tile detail unavailable', error);
           requestDraw();
