@@ -20,12 +20,16 @@ pub(super) fn decode(bytes: Vec<u8>) -> Result<Vec<DecodedLayer>, TileError> {
         let mut features = Vec::new();
         for source in reader.get_features_as::<f64>(metadata.layer_index)? {
             let mut properties = source.properties.unwrap_or_default();
-            let class = match properties.remove("class") {
+            let mut text = |key| match properties.remove(key) {
                 Some(Value::String(value)) => Some(value),
                 _ => None,
             };
-            let subclass = match properties.remove("subclass") {
-                Some(Value::String(value)) => Some(value),
+            let class = text("class");
+            let subclass = text("subclass");
+            let name = text("name_en").or_else(|| text("name:latin"));
+            let rank = match properties.remove("rank") {
+                Some(Value::Int(value) | Value::SInt(value)) => u32::try_from(value).ok(),
+                Some(Value::UInt(value)) => u32::try_from(value).ok(),
                 _ => None,
             };
             let geometry = match source.geometry {
@@ -69,6 +73,8 @@ pub(super) fn decode(bytes: Vec<u8>) -> Result<Vec<DecodedLayer>, TileError> {
             features.push(Feature {
                 class,
                 subclass,
+                name,
+                rank,
                 geometry,
                 fill: None,
             });

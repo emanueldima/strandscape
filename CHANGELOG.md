@@ -2,6 +2,9 @@
 
 ## 2026-12-02
 
+- Request: draw rivers and names from OpenStreetMap (step 2, name data; not drawn yet).
+- `tiles::Feature` gained `name` (English, else local Latin) and `rank`. `geography::TileData` carries up to 15 `Label`s per tile: cities, towns, seas, and lakes, most important first. `simplify` drops accents the map font lacks and rejects other scripts, using the new `unicode-normalization` dependency. Added label-selection, font, and round-trip tests.
+
 - Request: draw rivers and names from OpenStreetMap (step 1, rivers).
 - The tile workers now also mesh the `waterway` layer. `Terrain::stroke` drapes its lines as ribbons of water, 1/384 of a tile wide and cut at the tile's edges; `geography` adds them to `TileData::water`, so drawing and gap filling are unchanged. Ribbon pieces are convex, so `clip_face` splits them along terrain faces directly; `fill`'s general overlays took up to ten times longer in Wasm. Added a ribbon test.
 

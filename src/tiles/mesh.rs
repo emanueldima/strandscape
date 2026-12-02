@@ -198,6 +198,8 @@ pub(super) fn build(
             features.push(Feature {
                 class: feature.class,
                 subclass: feature.subclass,
+                name: feature.name,
+                rank: feature.rank,
                 geometry,
                 fill,
             });

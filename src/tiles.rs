@@ -53,6 +53,10 @@ pub(crate) struct Layer<V = [f64; 3]> {
 pub(crate) struct Feature<V = [f64; 3]> {
     pub(crate) class: Option<String>,
     pub(crate) subclass: Option<String>,
+    // English, or else the local name in Latin script.
+    pub(crate) name: Option<String>,
+    // Importance of a place; 1 is highest.
+    pub(crate) rank: Option<u32>,
     pub(crate) geometry: Geometry<V>,
     pub(crate) fill: Option<Rc<Mesh>>,
 }
@@ -398,6 +402,8 @@ fn prepare(info: TileInfo, decoded: Vec<vector::DecodedLayer>) -> Result<Prepare
             features.push(Feature {
                 class: feature.class,
                 subclass: feature.subclass,
+                name: feature.name,
+                rank: feature.rank,
                 geometry,
                 fill: None,
             });
