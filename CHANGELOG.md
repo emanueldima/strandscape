@@ -2,6 +2,9 @@
 
 ## 2026-12-02
 
+- Request: fix the stall while scrolling to zoom.
+- Each scroll event tested the cursor ray against every triangle of all active tiles. `Mesh::hit` now first tests the ray against the mesh's bounding box and skips the mesh on a miss. APIs unchanged. Added a failing-then-passing ray/box test.
+
 - Request: draw only visible tiles.
 - `scene::Mesh` now computes a private bounding box in `Mesh::new`; `Renderer::draw` skips meshes for which `Mesh::visible` finds the box outside the view. Scene items, picking, and tile loading are unchanged. Added a failing-then-passing culling test.
 

@@ -234,6 +234,11 @@ impl Mesh {
     }
 
     fn hit(&self, ray: &Ray) -> Option<f32> {
+        // Skip whole tiles away from the ray; each holds over 100,000 triangles.
+        if !self.crosses_bounds(ray) {
+            return None;
+        }
+
         // Test both triangle faces; the nearest positive hit is the visible surface.
         self.triangles
             .iter()
@@ -261,7 +266,36 @@ impl Mesh {
             })
             .min_by(f32::total_cmp)
     }
+
+    // Report whether the ray passes through the bounding box ahead of its origin.
+    fn crosses_bounds(&self, ray: &Ray) -> bool {
+        let [min, max] = self.bounds;
+        // Pad for rounding, so flat meshes and edge hits are never lost.
+        let margin = BOUNDS_MARGIN * min.abs().max(max.abs()).max(ray.origin.abs()).max_element();
+
+        // Intersect the ray's spans between each pair of opposite box sides.
+        let mut near = 0.0_f32;
+        let mut far = f32::INFINITY;
+        for axis in 0..3 {
+            let low = min[axis] - margin - ray.origin[axis];
+            let high = max[axis] + margin - ray.origin[axis];
+            if ray.direction[axis] == 0.0 {
+                // A parallel ray stays between the sides or never enters.
+                if low > 0.0 || high < 0.0 {
+                    return false;
+                }
+                continue;
+            }
+            let [a, b] = [low, high].map(|offset| offset / ray.direction[axis]);
+            near = near.max(a.min(b));
+            far = far.min(a.max(b));
+        }
+        near <= far
+    }
 }
+
+// Relative to the largest coordinate involved.
+const BOUNDS_MARGIN: f32 = 1e-5;
 
 impl Item {
     fn hit(&self, ray: &Ray, space: Space) -> Option<f32> {
@@ -459,6 +493,56 @@ mod tests {
         // Behind the camera and beyond the far plane.
         assert!(!visible(Vec3::Y * 20.0, 1.0));
         assert!(!visible(Vec3::Y * -200.0, 1.0));
+    }
+
+    #[test]
+    fn ray_skips_distant_meshes() {
+        // A flat quad, such as water, and a sloping one, such as terrain.
+        for slope in [0.0, 0.5] {
+            let corners = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]]
+                .map(|[x, z]| Vec3::new(x, 0.3 + x * slope, z));
+            let mesh = Mesh::new(
+                [[0, 1, 2], [0, 2, 3]]
+                    .map(|face| {
+                        face.map(|index: usize| MeshVertex {
+                            position: corners[index],
+                            color: [1.0; 4],
+                        })
+                    })
+                    .to_vec(),
+            );
+
+            // Every point on the quad stays hittable, including edges and vertical rays,
+            // which run parallel to the box sides.
+            for origin in [
+                Vec3::new(0.0, 20.0, 0.0),
+                Vec3::new(7.0, 9.0, -13.0),
+                Vec3::new(-15.0, 2.0, 0.0),
+            ] {
+                for step in 0..=100 {
+                    let [x, z] = [step % 10, step / 10].map(|i| i as f32 * 0.2 - 1.0);
+                    let target = Vec3::new(x, 0.3 + x * slope, z);
+                    let direction = (target - origin).normalize();
+                    assert!(mesh.crosses_bounds(&Ray { origin, direction }));
+                    let origin = target + Vec3::Y * 20.0;
+                    let direction = Vec3::NEG_Y;
+                    assert!(mesh.crosses_bounds(&Ray { origin, direction }));
+                }
+            }
+
+            // Beside the quad, and pointing away from it.
+            for (origin, direction) in [
+                (Vec3::new(1.5, 20.0, 0.0), Vec3::NEG_Y),
+                (Vec3::new(0.0, 20.0, -1.5), Vec3::NEG_Y),
+                (Vec3::new(0.0, 20.0, 0.0), Vec3::Y),
+                (
+                    Vec3::new(0.0, 20.0, 0.0),
+                    Vec3::new(1.0, -1.0, 0.0).normalize(),
+                ),
+            ] {
+                assert!(!mesh.crosses_bounds(&Ray { origin, direction }));
+            }
+        }
     }
 
     #[test]
