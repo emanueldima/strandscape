@@ -188,7 +188,8 @@ request retains all required grids while building, even with a smaller cache.
 The app fetches all four zoom-one tiles at startup and keeps them. They meet at Greenwich
 and the equator and extend to about 85° north and south, and they supply ground heights
 for places outside the drawn tiles. `Config.layers` limits which vector layers are meshed;
-the app keeps only `water`.
+the app keeps `water` and `waterway`. Rivers come as lines from zoom 4; `Terrain::stroke`
+turns them into ribbons of water, at most 2 CSS pixels wide.
 
 On each draw, the app asks `tile_selection` for the tiles that would show the view at full
 detail: zooms 1–10, split when wider than 768 CSS pixels, 20 tiles at most. `TileStore::plan`

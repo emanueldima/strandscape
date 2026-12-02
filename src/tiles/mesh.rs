@@ -214,6 +214,68 @@ pub(super) fn build(
 }
 
 impl Terrain {
+    // Drape lines as ribbons of the given width in degrees, cut at the tile's edges.
+    pub(crate) fn stroke(&self, lines: &[Vec<[f64; 3]>], width: f64) -> Mesh {
+        let half = width * 0.5;
+        let mut output = Builder::default();
+        for line in lines {
+            let Some(&[mut x, mut y, _]) = line.first() else {
+                continue;
+            };
+            for (index, &[next_x, next_y, _]) in line.iter().enumerate().skip(1) {
+                let [dx, dy] = [next_x - x, next_y - y];
+                let length = dx.hypot(dy);
+                // Merge steps too short to see, but keep the line's end.
+                if length == 0.0 || (length < half && index + 1 < line.len()) {
+                    continue;
+                }
+                // Extend both ends by half the width, so ribbons stay whole around bends.
+                let [ax, ay] = [dx / length * half, dy / length * half];
+                let quad = [
+                    [x - ax - ay, y - ay + ax],
+                    [next_x + ax - ay, next_y + ay + ax],
+                    [next_x + ax + ay, next_y + ay - ax],
+                    [x - ax + ay, y - ay - ax],
+                ];
+                self.drape_quad(quad, &mut output);
+                [x, y] = [next_x, next_y];
+            }
+        }
+        output.mesh
+    }
+
+    // Split a quad along terrain faces. General overlays, as in `fill`, take ten times longer.
+    fn drape_quad(&self, quad: [[f64; 2]; 4], output: &mut Builder) {
+        let low = quad
+            .into_iter()
+            .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1])]);
+        let high = quad
+            .into_iter()
+            .reduce(|a, b| [a[0].max(b[0]), a[1].max(b[1])]);
+        let (Some([west, south]), Some([east, north])) = (low, high) else {
+            return;
+        };
+        let columns = self.x.partition_point(|&x| x <= west).saturating_sub(1)
+            ..self.x.partition_point(|&x| x < east).min(CELL_SPAN);
+        let rows = self.y.partition_point(|&y| y >= north).saturating_sub(1)
+            ..self.y.partition_point(|&y| y > south).min(CELL_SPAN);
+        for row in rows {
+            for column in columns.clone() {
+                let cell = row * CELL_SPAN + column;
+                for indices in &self.mesh.indices[self.cells[cell]..self.cells[cell + 1]] {
+                    let face = indices.map(|index| self.mesh.vertices[index as usize]);
+                    let polygon = clip_face(&quad, face);
+                    for index in 2..polygon.len() {
+                        output.push(
+                            [polygon[0], polygon[index - 1], polygon[index]]
+                                .map(|point| drape(point, face)),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     fn fill(&self, polygons: &[Vec<Vec<[f64; 3]>>]) -> Result<Mesh, TileError> {
         let mut output = Builder::default();
         let mut overlay = Overlay::<i64>::new_custom(
@@ -494,6 +556,32 @@ fn triangulate(rings: &[Vec<IntPoint<i64>>]) -> Result<Vec<[IntPoint<i64>; 3]>, 
         triangles.push(b);
     }
     Ok(triangles)
+}
+
+// Cut a convex polygon to a counterclockwise face, one side at a time.
+fn clip_face(polygon: &[[f64; 2]], face: [[f64; 3]; 3]) -> Vec<[f64; 2]> {
+    let mut polygon = polygon.to_vec();
+    for index in 0..face.len() {
+        let [a, b] = [face[index], face[(index + 1) % face.len()]];
+        let inside = |p: [f64; 2]| (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+        let mut kept = Vec::with_capacity(polygon.len() + 1);
+        for (index, &start) in polygon.iter().enumerate() {
+            let end = polygon[(index + 1) % polygon.len()];
+            let [from, to] = [inside(start), inside(end)];
+            if from >= 0.0 {
+                kept.push(start);
+            }
+            if (from < 0.0) != (to < 0.0) {
+                let t = from / (from - to);
+                kept.push([0, 1].map(|axis| start[axis] + (end[axis] - start[axis]) * t));
+            }
+        }
+        if kept.is_empty() {
+            return kept;
+        }
+        polygon = kept;
+    }
+    polygon
 }
 
 fn clip_tile(points: &[IntPoint<i64>; 3], bounds: [f64; 4]) -> Vec<IntPoint<i64>> {

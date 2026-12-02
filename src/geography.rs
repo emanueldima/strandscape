@@ -8,6 +8,7 @@ pub(crate) use crate::tiles::TileError;
 pub(crate) use crate::tiles::TileSource;
 #[cfg(target_arch = "wasm32")]
 use {
+    crate::tiles::Geometry,
     js_sys::{Array, Promise, Uint8Array},
     wasm_bindgen::{JsCast, JsValue},
     wasm_bindgen_futures::JsFuture,
@@ -18,6 +19,7 @@ use {
 pub(crate) struct TileData {
     pub(crate) id: TileInfo,
     pub(crate) terrain: Rc<Terrain>,
+    // Lakes, seas, and rivers.
     pub(crate) water: Vec<Rc<Mesh>>,
 }
 
@@ -69,7 +71,7 @@ impl TileLoader {
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn tile_source() -> Result<TileSource, TileError> {
     TileSource::new(crate::tiles::Config {
-        layers: Some(vec![WATER_LAYER.into()]),
+        layers: Some(vec![WATER_LAYER.into(), RIVER_LAYER.into()]),
         tile_capacity: 1,
         ..Default::default()
     })
@@ -81,13 +83,24 @@ pub(crate) async fn fetch_tile(
     id: TileInfo,
 ) -> Result<TileData, TileError> {
     let tile = source.fetch_tile(id).await?;
-    let water = tile
-        .layers
-        .iter()
-        .filter(|layer| layer.name == WATER_LAYER)
-        .flat_map(|layer| &layer.features)
+    let features = |name| {
+        tile.layers
+            .iter()
+            .filter(move |layer| layer.name == name)
+            .flat_map(|layer| &layer.features)
+    };
+    let mut water: Vec<_> = features(WATER_LAYER)
         .filter_map(|feature| feature.fill.clone())
         .collect();
+
+    // Rivers too narrow for an outline come as lines; draw them as ribbons of water.
+    let [west, _, east, _] = id.bounds();
+    for feature in features(RIVER_LAYER) {
+        if let Geometry::Lines(lines) = &feature.geometry {
+            let ribbon = tile.terrain.stroke(lines, (east - west) * RIVER_WIDTH);
+            water.push(Rc::new(ribbon));
+        }
+    }
     Ok(TileData {
         id,
         terrain: Rc::clone(&tile.terrain),
@@ -97,6 +110,11 @@ pub(crate) async fn fetch_tile(
 
 #[cfg(target_arch = "wasm32")]
 const WATER_LAYER: &str = "water";
+#[cfg(target_arch = "wasm32")]
+const RIVER_LAYER: &str = "waterway";
+// Share of a tile's width; tiles are at most 768 CSS pixels wide, so at most 2 pixels.
+#[cfg(target_arch = "wasm32")]
+const RIVER_WIDTH: f64 = 1.0 / 384.0;
 
 // Pack a tile for transfer between threads: id, terrain, then water meshes.
 pub(crate) fn encode(tile: &TileData) -> Vec<u8> {

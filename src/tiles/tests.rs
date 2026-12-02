@@ -827,6 +827,42 @@ fn meshes_match_at_tile_seams() {
 }
 
 #[test]
+fn strokes_follow_the_terrain() {
+    let info = TileInfo {
+        zoom: 10,
+        x: 532,
+        y: 360,
+    };
+    let tile = fixture_tile(info, Vec::new(), |x, y| ((x + y) % 100) as f64);
+    let [west, south, east, north] = info.bounds();
+    let middle = (south + north) * 0.5;
+    let width = (east - west) / 100.0;
+
+    // A straight line leaving the tile on both sides is cut at its edges.
+    let outside = (east - west) * 0.1;
+    let line = vec![
+        [west - outside, middle, 0.0],
+        [west + outside, middle, 0.0],
+        [east + outside, middle, 0.0],
+    ];
+    let mesh = tile.terrain.stroke(&[line], width);
+    for &[longitude, latitude, height] in &mesh.vertices {
+        assert!((west - 1e-6..=east + 1e-6).contains(&longitude));
+        assert!((latitude - middle).abs() <= width * 0.5 + 1e-6);
+        let ground = tile.terrain.height([longitude, latitude]).unwrap();
+        assert!((height - ground).abs() < 0.1);
+    }
+    // Each end of the inner joint overlaps its neighbor by half the width.
+    let area: f64 = mesh
+        .indices
+        .iter()
+        .map(|indices| face_area(indices.map(|i| mesh.vertices[i as usize])))
+        .sum();
+    let expected = (east - west + width) * width;
+    assert!((area / expected - 1.0).abs() < 1e-3, "{area} {expected}");
+}
+
+#[test]
 fn lines_follow_terrain_faces() {
     let info = TileInfo {
         zoom: 14,

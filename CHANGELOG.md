@@ -2,6 +2,9 @@
 
 ## 2026-12-02
 
+- Request: draw rivers and names from OpenStreetMap (step 1, rivers).
+- The tile workers now also mesh the `waterway` layer. `Terrain::stroke` drapes its lines as ribbons of water, 1/384 of a tile wide and cut at the tile's edges; `geography` adds them to `TileData::water`, so drawing and gap filling are unchanged. Ribbon pieces are convex, so `clip_face` splits them along terrain faces directly; `fill`'s general overlays took up to ten times longer in Wasm. Added a ribbon test.
+
 - Request: stop the map from dropping to level 1 or 2 for a second when panning or zooming out.
 - One missing tile made `cover` replace every ready tile around it with a coarse ancestor. `TileStore::plan` now keeps ready tiles, reuses finer ones when zooming out, and returns the remaining `gaps`, replacing the rule that areas sharpen only once complete. `sculptor::Gap` fills each with a piece cut from a ready coarser tile by the new `scene::Mesh::crop`; place and event heights follow the piece. Added `TileInfo::within` and planning and crop tests.
 
