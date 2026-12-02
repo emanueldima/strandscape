@@ -101,6 +101,10 @@ impl Renderer {
         for item in &mut scene.items {
             match item {
                 Item::Mesh(mesh) => {
+                    // Skip map tiles outside the view.
+                    if !mesh.visible(clip_from_world) {
+                        continue;
+                    }
                     triangles += mesh.triangles.len();
                     list.mesh_offsets.push((
                         list.planes[Layer::World as usize].len() as u32,

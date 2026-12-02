@@ -2,6 +2,9 @@
 
 ## 2026-12-02
 
+- Request: draw only visible tiles.
+- `scene::Mesh` now computes a private bounding box in `Mesh::new`; `Renderer::draw` skips meshes for which `Mesh::visible` finds the box outside the view. Scene items, picking, and tile loading are unchanged. Added a failing-then-passing culling test.
+
 - Request: replace the debug checkbox with a code constant, exclude inactivity from FPS, and fix the missing polygon count.
 - `DEBUG` in `web/app.js` controls the overlay and tile outlines. FPS times each drawn frame until the next animation frame. `make serve` now runs `tools/serve.py`, which sends `Cache-Control: no-cache`; without it, browsers could pair a new page with a cached script that never set the polygon count.
 

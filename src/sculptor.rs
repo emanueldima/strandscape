@@ -492,7 +492,7 @@ impl TileMeshes {
         let meshes = [land, water]
             .into_iter()
             .filter(|faces| !faces.is_empty())
-            .map(|triangles| Rc::new(Mesh { triangles }))
+            .map(|triangles| Rc::new(Mesh::new(triangles)))
             .collect();
         Self {
             meshes,

@@ -3,7 +3,7 @@ use {
         camera::{Camera, Ray},
         text::{TextLayout, TextSpec},
     },
-    glam::{Mat2, Mat4, Quat, Vec2, Vec3, Vec4},
+    glam::{BVec3, Mat2, Mat4, Quat, Vec2, Vec3, Vec4},
 };
 
 pub(crate) struct Scene {
@@ -49,6 +49,7 @@ pub(crate) enum Space {
 
 pub(crate) struct Mesh {
     pub(crate) triangles: Vec<[MeshVertex; 3]>,
+    bounds: [Vec3; 2],
 }
 
 #[repr(C)]
@@ -204,6 +205,34 @@ impl Scene {
 }
 
 impl Mesh {
+    pub(crate) fn new(triangles: Vec<[MeshVertex; 3]>) -> Self {
+        let bounds = triangles.iter().flatten().fold(
+            [Vec3::INFINITY, Vec3::NEG_INFINITY],
+            |[min, max], vertex| [min.min(vertex.position), max.max(vertex.position)],
+        );
+        Self { triangles, bounds }
+    }
+
+    // Report whether the bounding box may be on screen; boxes near a corner can pass unseen.
+    pub(crate) fn visible(&self, clip_from_world: Mat4) -> bool {
+        let [min, max] = self.bounds;
+        let corners: [Vec4; 8] = std::array::from_fn(|index| {
+            let upper = BVec3::new(index & 1 != 0, index & 2 != 0, index & 4 != 0);
+            clip_from_world * Vec3::select(upper, max, min).extend(1.0)
+        });
+
+        // Reject only when every corner lies outside the same clip plane.
+        let outside: [fn(&Vec4) -> bool; 6] = [
+            |p| p.x < -p.w,
+            |p| p.x > p.w,
+            |p| p.y < -p.w,
+            |p| p.y > p.w,
+            |p| p.z < 0.0,
+            |p| p.z > p.w,
+        ];
+        !outside.iter().any(|plane| corners.iter().all(plane))
+    }
+
     fn hit(&self, ray: &Ray) -> Option<f32> {
         // Test both triangle faces; the nearest positive hit is the visible surface.
         self.triangles
@@ -402,6 +431,37 @@ mod tests {
     };
 
     #[test]
+    fn culls_meshes_outside_view() {
+        // Look down at the origin from 10 units, seeing about 4 units each way.
+        let camera = Camera::new(CameraConfig {
+            position: Vec3::Y * 10.0,
+            focus: Vec3::ZERO,
+            vertical_fov: 45.0_f32.to_radians(),
+            near: 0.1,
+            far: 100.0,
+        });
+        let clip = camera.clip_from_world(1.0).unwrap();
+        let visible = |center: Vec3, size: f32| {
+            let corners = [Vec3::new(-1.0, 0.0, -1.0), Vec3::X, Vec3::Z];
+            Mesh::new(vec![corners.map(|corner| MeshVertex {
+                position: center + corner * size,
+                color: [1.0; 4],
+            })])
+            .visible(clip)
+        };
+        assert!(visible(Vec3::ZERO, 1.0));
+        // Partly visible, and larger than the view with every corner outside it.
+        assert!(visible(Vec3::X * 4.5, 1.0));
+        assert!(visible(Vec3::ZERO, 50.0));
+        for direction in [Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z] {
+            assert!(!visible(direction * 8.0, 1.0));
+        }
+        // Behind the camera and beyond the far plane.
+        assert!(!visible(Vec3::Y * 20.0, 1.0));
+        assert!(!visible(Vec3::Y * -200.0, 1.0));
+    }
+
+    #[test]
     fn zoom_keeps_water_point() {
         let water = plane(
             Vec3::ZERO,
@@ -426,8 +486,8 @@ mod tests {
                 Vec3::new(-10.0, height - 0.4, 10.0),
             ];
             items.push(Item::Mesh(
-                Mesh {
-                    triangles: [[0, 1, 2], [0, 2, 3]]
+                Mesh::new(
+                    [[0, 1, 2], [0, 2, 3]]
                         .map(|indices| {
                             indices.map(|index| MeshVertex {
                                 position: vertices[index],
@@ -435,7 +495,7 @@ mod tests {
                             })
                         })
                         .to_vec(),
-                }
+                )
                 .into(),
             ));
         }
@@ -666,19 +726,17 @@ mod tests {
                 color: [1.0; 4],
             }),
             Item::Mesh(
-                Mesh {
-                    triangles: vec![
-                        [
-                            Vec3::new(-1.0, -1.0, 3.0),
-                            Vec3::new(1.0, -1.0, 3.0),
-                            Vec3::new(0.0, 1.0, 3.0),
-                        ]
-                        .map(|position| MeshVertex {
-                            position,
-                            color: [1.0; 4],
-                        }),
-                    ],
-                }
+                Mesh::new(vec![
+                    [
+                        Vec3::new(-1.0, -1.0, 3.0),
+                        Vec3::new(1.0, -1.0, 3.0),
+                        Vec3::new(0.0, 1.0, 3.0),
+                    ]
+                    .map(|position| MeshVertex {
+                        position,
+                        color: [1.0; 4],
+                    }),
+                ])
                 .into(),
             ),
         ]);
