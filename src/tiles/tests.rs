@@ -40,6 +40,18 @@ fn buffered_vertex_at_grid_edge() {
 }
 
 #[test]
+fn tile_bounds_follow_mercator() {
+    let info = TileInfo {
+        zoom: 1,
+        x: 1,
+        y: 0,
+    };
+    let [west, south, east, north] = info.bounds();
+    assert_eq!([west, south, east], [0.0, 0.0, 180.0]);
+    assert!((north - 85.051_128_78).abs() < 1e-6);
+}
+
+#[test]
 fn meshes_round_trip_as_bytes() {
     let info = TileInfo {
         zoom: 2,

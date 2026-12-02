@@ -50,6 +50,14 @@ pub(crate) struct Config<'a> {
     pub(crate) font: FontId,
     pub(crate) viewport: Vec2,
     pub(crate) timeline_offset: f32,
+    pub(crate) debug: Debug,
+}
+
+// Tile outlines and IDs drawn over the map.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Debug {
+    Shown,
+    Hidden,
 }
 
 #[derive(Debug, Error)]
@@ -352,6 +360,14 @@ pub(crate) fn build(
         );
     }
 
+    if let (Debug::Shown, Some(map), Some(projection)) = (config.debug, map, &projection) {
+        // Flat outlines above the highest terrain stay visible without draping.
+        let height = Vec3::Y * (height_range[1] + SURFACE_OFFSET);
+        for tile in map {
+            outline_tile(&mut items, tile.id, projection, height, config);
+        }
+    }
+
     // Fit the map and raised events between the title and timeline, including on wide views.
     let half_size = projection.as_ref().map_or(Vec2::ONE, |projection| {
         let corner = projection.project(-90.0, 180.0);
@@ -506,6 +522,47 @@ impl Projection {
     }
 }
 
+// Outline a tile and print its ID inside the northwest corner, e.g. "2/1/1".
+fn outline_tile(
+    items: &mut Vec<Item>,
+    id: TileInfo,
+    projection: &Projection,
+    height: Vec3,
+    config: &Config<'_>,
+) {
+    let settings = config.settings;
+    let color = settings.theme.colors.debug.linear;
+    let [west, south, east, north] = id.bounds();
+    let corners = [(north, west), (north, east), (south, east), (south, west)]
+        .map(|(latitude, longitude)| projection.project(latitude, longitude) + height);
+    for index in 0..corners.len() {
+        items.push(Item::Tube(Tube {
+            start: corners[index],
+            end: corners[(index + 1) % corners.len()],
+            radius: settings.layout.line_width * 0.5,
+            color,
+        }));
+    }
+
+    // Without a background pane, the label never intercepts clicks.
+    text(
+        items,
+        &format!("{}/{}/{}", id.zoom, id.x, id.y),
+        Transform {
+            space: Space::Overlay,
+            offset: Vec2::new(TILE_LABEL_INSET_PX, -TILE_LABEL_INSET_PX),
+            translation: corners[0],
+            rotation: Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+            scale: Vec3::splat(settings.layout.text.scale),
+        },
+        None,
+        config,
+        color,
+        None,
+    );
+}
+
+const TILE_LABEL_INSET_PX: f32 = 4.0;
 const MIN_TIME_SPAN: f64 = 1.0;
 const LAND_OFFSET: f32 = 0.005;
 const LAKE_OFFSET: f32 = 0.01;
@@ -599,6 +656,65 @@ mod tests {
     };
 
     #[test]
+    fn debug_outlines_tiles() {
+        let settings = config::load(config::Kind::Dark).unwrap();
+        let composition = Composition {
+            title: String::new(),
+            strand: Vec::new(),
+            places: Vec::new(),
+        };
+        // Terrain peaks at 1,000 m; the outline must clear it.
+        let mut tile = fixture(
+            &[[[-1.0, 0.0, 0.0], [0.0, 0.0, 1000.0], [0.0, 1.0, 0.0]]],
+            &[],
+        );
+        tile.id = TileInfo {
+            zoom: 2,
+            x: 1,
+            y: 1,
+        };
+        let map = [tile];
+        let build_scene = |debug| {
+            build(
+                &mut MeshCache::new(),
+                &composition,
+                Some(&map),
+                &Config {
+                    settings: &settings,
+                    font: FontId(0),
+                    viewport: Vec2::new(800.0, 600.0),
+                    timeline_offset: 0.0,
+                    debug,
+                },
+            )
+            .unwrap()
+        };
+        let hidden = build_scene(Debug::Hidden);
+        let shown = build_scene(Debug::Shown);
+
+        // Four edges and one label follow the ordinary items, keeping bindings valid.
+        let extra = &shown.scene.items[hidden.scene.items.len()..];
+        assert_eq!(extra.len(), 5);
+        let peak = 1000.0 * settings.layout.map.terrain.elevation_scale + LAND_OFFSET;
+        for index in 0..4 {
+            let (Item::Tube(edge), Item::Tube(next)) = (&extra[index], &extra[(index + 1) % 4])
+            else {
+                panic!("expected outline edges")
+            };
+            assert_eq!(edge.end, next.start);
+            assert!(edge.start.y > peak);
+            assert_eq!(edge.color, settings.theme.colors.debug.linear);
+        }
+        let (Item::Tube(north), Item::Text(label)) = (&extra[0], &extra[4]) else {
+            panic!("expected a tile label")
+        };
+        assert_eq!(label.spec.content, "2/1/1");
+        assert_eq!(label.transform.translation, north.start);
+        assert!(north.start.x < north.end.x);
+        assert!(label.background.is_none());
+    }
+
+    #[test]
     fn terrain_uses_vertex_colors() {
         for kind in [config::Kind::Light, config::Kind::Dark] {
             let mut settings = config::load(kind).unwrap();
@@ -649,6 +765,7 @@ mod tests {
                         font: FontId(0),
                         viewport: Vec2::new(800.0, 600.0),
                         timeline_offset: 0.0,
+                        debug: Debug::Hidden,
                     },
                 )
                 .unwrap()
@@ -744,6 +861,7 @@ mod tests {
                 font: FontId(0),
                 viewport,
                 timeline_offset: 0.0,
+                debug: Debug::Hidden,
             },
         )
         .unwrap();
@@ -885,6 +1003,7 @@ mod tests {
                 font: FontId(0),
                 viewport: Vec2::new(800.0, 500.0),
                 timeline_offset: 0.0,
+                debug: Debug::Hidden,
             },
         )
         .unwrap();
@@ -964,6 +1083,7 @@ mod tests {
                 font: FontId(0),
                 viewport: Vec2::new(800.0, 500.0),
                 timeline_offset: 0.0,
+                debug: Debug::Hidden,
             },
         )
         .unwrap();
@@ -991,6 +1111,7 @@ mod tests {
                     font: FontId(0),
                     viewport: Vec2::new(800.0, 500.0),
                     timeline_offset: 0.0,
+                    debug: Debug::Hidden,
                 }
             ),
             Err(BuildError::MissingGround)
@@ -1022,6 +1143,7 @@ mod tests {
                 font: FontId(0),
                 viewport: Vec2::new(800.0, 500.0),
                 timeline_offset: 0.0,
+                debug: Debug::Hidden,
             },
         )
         .unwrap();

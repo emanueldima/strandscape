@@ -1,6 +1,6 @@
 use {
     crate::{
-        app::{App, Target, Viewport},
+        app::{App, Debug, Target, Viewport},
         geography,
         tiles::TileInfo,
     },
@@ -41,6 +41,15 @@ impl WebApp {
 
     pub fn set_theme(&mut self, preference: &str) -> Result<(), JsError> {
         apply_style(&self.0.set_theme(preference)?)
+    }
+
+    pub fn set_debug(&mut self, shown: bool) -> Result<(), JsError> {
+        let debug = if shown { Debug::Shown } else { Debug::Hidden };
+        Ok(self.0.set_debug(debug)?)
+    }
+
+    pub fn triangles(&self) -> usize {
+        self.0.triangles()
     }
 
     pub fn draw(&mut self) -> Result<bool, JsError> {

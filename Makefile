@@ -8,7 +8,7 @@ web:
 
 serve:
 	lsof -tiTCP:8080 -sTCP:LISTEN | xargs kill 2>/dev/null || true
-	python3 -m http.server 8080 --directory web
+	python3 tools/serve.py 8080
 
 check:
 	cargo fmt --check

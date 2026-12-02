@@ -14,6 +14,7 @@ use {
     serde::Deserialize,
     std::{
         collections::{BTreeSet, HashMap},
+        f64::consts::PI,
         rc::Rc,
     },
     thiserror::Error,
@@ -92,6 +93,26 @@ pub(crate) enum TileError {
     MissingElevation,
     #[error("Invalid tile message")]
     InvalidMessage,
+}
+
+impl TileInfo {
+    // Web Mercator edges in degrees: [west, south, east, north].
+    pub(crate) fn bounds(self) -> [f64; 4] {
+        let width = f64::from(1_u32 << self.zoom);
+        let longitude = |x: u32| (f64::from(x) / width - 0.5) * LONGITUDE_SPAN;
+        let latitude = |y: u32| {
+            (PI * (1.0 - 2.0 * f64::from(y) / width))
+                .sinh()
+                .atan()
+                .to_degrees()
+        };
+        [
+            longitude(self.x),
+            latitude(self.y + 1),
+            longitude(self.x + 1),
+            latitude(self.y),
+        ]
+    }
 }
 
 impl TileSource {

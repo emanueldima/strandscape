@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-02
+
+- Request: replace the debug checkbox with a code constant, exclude inactivity from FPS, and fix the missing polygon count.
+- `DEBUG` in `web/app.js` controls the overlay and tile outlines. FPS times each drawn frame until the next animation frame. `make serve` now runs `tools/serve.py`, which sends `Cache-Control: no-cache`; without it, browsers could pair a new page with a cached script that never set the polygon count.
+
+- Request: add a debug checkbox, on by default, for an FPS/draw-time/polygon overlay and blue tile outlines with IDs.
+- Sculptor appends outline tubes and an ID label per active tile when `Config.debug` is `Debug::Shown`; `TileInfo::bounds` supplies the edges and `colors.debug` the color. `Renderer::draw` now returns the submitted triangle count. App and web expose `set_debug` and `triangles`; toggling preserves camera and selection. Added bounds and outline tests.
+
 ## 2026-12-01
 
 - Request: stop the FPS drop to ~1 when the zoom level changes; move tile loading into a Web Worker.

@@ -16,12 +16,12 @@ use {
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) use crate::render::Target;
-pub(crate) use crate::render::Viewport;
 #[cfg(target_arch = "wasm32")]
 use crate::{
     render::RenderConfig,
     text::{FontConfig, FontSystem},
 };
+pub(crate) use crate::{render::Viewport, sculptor::Debug};
 
 pub(crate) struct App {
     settings: config::Config,
@@ -35,6 +35,8 @@ pub(crate) struct App {
     renderer: Renderer,
     viewport: Vec2,
     selected: Option<String>,
+    debug: Debug,
+    triangles: usize,
 }
 
 struct TileStore {
@@ -111,6 +113,7 @@ impl App {
                 font: FONT,
                 viewport: size,
                 timeline_offset: 0.0,
+                debug: Debug::Shown,
             },
         )?;
         let renderer = Renderer::new(
@@ -139,6 +142,8 @@ impl App {
                 renderer,
                 viewport: size,
                 selected: None,
+                debug: Debug::Shown,
+                triangles: 0,
             },
             page_css,
         ))
@@ -154,6 +159,19 @@ impl App {
         Ok(self.settings.theme.page_css())
     }
 
+    pub(crate) fn set_debug(&mut self, debug: Debug) -> Result<(), AppError> {
+        if self.debug == debug {
+            return Ok(());
+        }
+        self.debug = debug;
+        self.rebuild(self.output.timeline.offset)
+    }
+
+    // Triangles submitted by the last draw, excluding text glyphs.
+    pub(crate) fn triangles(&self) -> usize {
+        self.triangles
+    }
+
     pub(crate) fn draw(&mut self) -> Result<bool, AppError> {
         let parents = if self.output.scene.camera.distance() * DETAIL_SCALE <= self.initial_distance
         {
@@ -164,12 +182,12 @@ impl App {
         let (active, next) = self.tiles.borrow().plan(&parents);
         self.next_tile = next;
         let Some(active) = active else {
-            self.renderer.draw(&mut self.output.scene)?;
+            self.triangles = self.renderer.draw(&mut self.output.scene)?;
             return Ok(false);
         };
         // Stage at most one tile per frame while the previous set remains interactive.
         if let Some(id) = active.iter().find(|id| !self.mesh_cache.contains_key(id)) {
-            self.renderer.draw(&mut self.output.scene)?;
+            self.triangles = self.renderer.draw(&mut self.output.scene)?;
             let tile = sculptor::TileMeshes::build(&self.tiles.borrow().loaded[id], &self.settings);
             self.renderer.prepare_meshes(&tile.meshes);
             self.mesh_cache.insert(*id, tile);
@@ -191,7 +209,7 @@ impl App {
                 return Err(error);
             }
         }
-        self.renderer.draw(&mut self.output.scene)?;
+        self.triangles = self.renderer.draw(&mut self.output.scene)?;
         Ok(false)
     }
 
@@ -346,6 +364,7 @@ impl App {
                 font: FONT,
                 viewport: self.viewport,
                 timeline_offset,
+                debug: self.debug,
             },
         )?;
         // Resize, selection, and timeline scrolling preserve the user's camera.
@@ -403,6 +422,7 @@ struct SceneConfig<'a> {
     font: FontId,
     viewport: Vec2,
     timeline_offset: f32,
+    debug: Debug,
 }
 
 // Assemble independent inputs here so composer only handles event semantics.
@@ -420,6 +440,7 @@ fn build_scene(
             font: config.font,
             viewport: config.viewport,
             timeline_offset: config.timeline_offset,
+            debug: config.debug,
         },
     )?)
 }
@@ -500,6 +521,7 @@ mod tests {
                     font: FONT,
                     viewport: Vec2::new(800.0, 600.0),
                     timeline_offset: 0.0,
+                    debug: Debug::Hidden,
                 },
             )
             .unwrap();
@@ -533,6 +555,7 @@ mod tests {
                     font: FontId(0),
                     viewport: Vec2::new(800.0, 600.0),
                     timeline_offset: 0.0,
+                    debug: Debug::Hidden,
                 },
             )
             .unwrap();
@@ -578,6 +601,7 @@ mod tests {
                 font: FontId(0),
                 viewport: Vec2::new(1280.0, 800.0),
                 timeline_offset: 0.0,
+                debug: Debug::Hidden,
             },
         )
         .unwrap();
@@ -633,6 +657,7 @@ mod tests {
                 font: FontId(0),
                 viewport: Vec2::new(800.0, 500.0),
                 timeline_offset: 0.0,
+                debug: Debug::Hidden,
             },
         )
         .unwrap();
@@ -690,6 +715,7 @@ mod tests {
                     font: FontId(0),
                     viewport: Vec2::new(800.0, 500.0),
                     timeline_offset: 50.0,
+                    debug: Debug::Hidden,
                 },
             )
             .unwrap()
@@ -751,6 +777,7 @@ mod tests {
                 font: FontId(0),
                 viewport: Vec2::new(800.0, 500.0),
                 timeline_offset: 0.0,
+                debug: Debug::Hidden,
             },
         )
         .unwrap();
@@ -790,6 +817,7 @@ mod tests {
                     font: FontId(0),
                     viewport,
                     timeline_offset: 0.0,
+                    debug: Debug::Hidden,
                 },
             )
             .unwrap();
@@ -835,6 +863,7 @@ mod tests {
                 font: FontId(0),
                 viewport: Vec2::new(800.0, 500.0),
                 timeline_offset: 0.0,
+                debug: Debug::Hidden,
             },
         )
         .unwrap();
@@ -912,6 +941,7 @@ mod tests {
                 font: FontId(0),
                 viewport,
                 timeline_offset: 0.0,
+                debug: Debug::Hidden,
             },
         )
         .unwrap();
@@ -991,6 +1021,7 @@ mod tests {
                     font: FontId(0),
                     viewport: Vec2::new(320.0, 500.0),
                     timeline_offset: offset,
+                    debug: Debug::Hidden,
                 },
             )
             .unwrap();
@@ -1057,6 +1088,7 @@ mod tests {
                     font: FontId(0),
                     viewport,
                     timeline_offset: 0.0,
+                    debug: Debug::Hidden,
                 },
             )
             .unwrap();
@@ -1251,6 +1283,7 @@ mod tests {
                 font: FontId(0),
                 viewport,
                 timeline_offset: 0.0,
+                debug: Debug::Hidden,
             };
             let first =
                 build_scene(&mut sculptor::MeshCache::new(), &composition, &config).unwrap();

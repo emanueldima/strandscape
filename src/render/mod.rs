@@ -67,9 +67,10 @@ impl Renderer {
         })
     }
 
-    pub(crate) fn draw(&mut self, scene: &mut Scene) -> Result<(), RenderError> {
+    // Return the number of triangles submitted, excluding text glyphs.
+    pub(crate) fn draw(&mut self, scene: &mut Scene) -> Result<usize, RenderError> {
         if self.viewport.width == 0 || self.viewport.height == 0 {
-            return Ok(());
+            return Ok(0);
         }
 
         let clip_from_world = scene
@@ -94,14 +95,18 @@ impl Renderer {
         };
 
         let mut tubes = Vec::new();
+        let mut triangles = 0;
 
         // Flatten domain objects into drawing data; only the backend sees wgpu.
         for item in &mut scene.items {
             match item {
-                Item::Mesh(mesh) => list.mesh_offsets.push((
-                    list.planes[Layer::World as usize].len() as u32,
-                    self.gpu.prepare_mesh(mesh),
-                )),
+                Item::Mesh(mesh) => {
+                    triangles += mesh.triangles.len();
+                    list.mesh_offsets.push((
+                        list.planes[Layer::World as usize].len() as u32,
+                        self.gpu.prepare_mesh(mesh),
+                    ));
+                }
                 Item::Plane(plane) => {
                     // Invisible hit areas must not draw or occlude scene geometry.
                     if plane.color[3] == 0.0 {
@@ -167,7 +172,12 @@ impl Renderer {
             }
         }
         sort_text(&mut list.text.runs);
-        self.gpu.draw(&list)
+        self.gpu.draw(&list)?;
+
+        // Planes, spheres, and tubes are unindexed triangle lists.
+        let vertices =
+            list.planes.iter().map(Vec::len).sum::<usize>() + list.spheres.len() + list.tubes.len();
+        Ok(triangles + vertices / 3)
     }
 
     pub(crate) fn prepare_meshes(&mut self, meshes: &[Rc<Mesh>]) {

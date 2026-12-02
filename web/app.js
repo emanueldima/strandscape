@@ -1,9 +1,13 @@
 import init, { WebApp } from './pkg/strandscape.js';
 
+// Show the debug overlay, tile outlines, and tile IDs.
+const DEBUG = true;
+
 async function run() {
   const canvas = document.getElementById('scene');
   const status = document.getElementById('status');
   const fps = document.getElementById('fps');
+  const polygons = document.getElementById('polygons');
   const defaultFont = 'https://raw.githubusercontent.com/google/fonts/main/ofl/abeezee/ABeeZee-Regular.ttf';
   const query = new URLSearchParams(location.search);
   const fontUrl = query.get('font') ?? defaultFont;
@@ -27,18 +31,24 @@ async function run() {
     const app = await WebApp.create(canvas, worker, bytes, ...viewport,
       themeQuery.matches ? 'dark' : 'light');
     let previousTileIds;
+    app.set_debug(DEBUG);
     app.draw();
+    showPolygons();
+    document.getElementById('debug').hidden = !DEBUG;
     logVisibleTiles();
     status.hidden = true;
 
     const sampleMs = 500;
-    const idleMs = 250;
-    let sampleStart = null;
-    let lastDrawEnd = null;
-    let intervals = 0;
+    let frames = 0;
+    let framesMs = 0;
     let drawMs = 0;
+    let hides = 0;
     let frame = null;
     let retryTimer = null;
+
+    function showPolygons() {
+      polygons.textContent = `${app.triangles().toLocaleString()} polygons`;
+    }
 
     function logVisibleTiles() {
       const ids = app.visible_tiles();
@@ -61,7 +71,8 @@ async function run() {
         }
         const start = performance.now();
         if (app.draw()) requestDraw();
-        lastDrawEnd = performance.now();
+        measureFrame(timestamp, performance.now() - start);
+        showPolygons();
         logVisibleTiles();
         app.fetch_next_tile()?.then(requestDraw, error => {
           console.warn('Tile detail unavailable', error);
@@ -73,34 +84,34 @@ async function run() {
             requestDraw();
           }, 30000);
         });
-
-        // The first redraw after idle starts the clock for the next frame interval.
-        if (sampleStart === null) {
-          sampleStart = timestamp;
-          return;
-        }
-        intervals += 1;
-        drawMs += lastDrawEnd - start;
-        const elapsed = timestamp - sampleStart;
-        if (elapsed >= sampleMs) {
-          fps.textContent = `${Math.round(intervals * 1000 / elapsed)} FPS · ${(drawMs / intervals).toFixed(1)} ms draw`;
-          fps.hidden = false;
-          sampleStart = timestamp;
-          intervals = 0;
-          drawMs = 0;
-        }
       } catch (error) {
         report(error);
       }
     }
 
+    // Time a drawn frame until the browser can start the next one, drawn or not.
+    // Pauses between draws are never timed; stalls after a draw are.
+    function measureFrame(timestamp, duration) {
+      const hidesBefore = hides;
+      requestAnimationFrame(next => {
+        // Hidden pages suspend animation frames.
+        if (hides !== hidesBefore) return;
+        frames += 1;
+        framesMs += next - timestamp;
+        drawMs += duration;
+        if (framesMs < sampleMs) return;
+
+        fps.textContent = `${Math.round(frames * 1000 / framesMs)} FPS · ${(drawMs / frames).toFixed(1)} ms draw`;
+        frames = 0;
+        framesMs = 0;
+        drawMs = 0;
+      });
+    }
+
+    document.addEventListener('visibilitychange', () => { hides += 1; });
+
     function requestDraw() {
       if (frame !== null) return;
-      if (lastDrawEnd !== null && performance.now() - lastDrawEnd >= idleMs) {
-        sampleStart = null;
-        intervals = 0;
-        drawMs = 0;
-      }
       frame = requestAnimationFrame(draw);
     }
 

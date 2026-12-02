@@ -15,7 +15,8 @@
     "land": "#c7dbad",
     "foothill": "#e6dba3",
     "highland": "#ac8967",
-    "peak": "#e5e7e4"
+    "peak": "#e5e7e4",
+    "debug": "#1769e0"
   },
   "opacity": {
     "tubes": 0.5,

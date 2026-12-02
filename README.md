@@ -240,9 +240,17 @@ cargo test tiles::tests::fetches_live_tile -- --ignored --nocapture
 
 ### Running the application
 
-The top-right counter shows redraws per second from animation-frame timestamps
-and mean CPU time inside `app.draw()`. Each sample spans at least 500 ms. After
-250 ms of inactivity, the next redraw starts a fresh sample.
+The `DEBUG` constant in `web/app.js` shows or hides the top-right debug overlay
+and blue outlines with XYZ IDs for all active tiles; reload after changing it. Outlines are flat, just above the
+highest terrain; theme `colors.debug` sets their color. The polygon count covers every
+triangle submitted by the last draw, including off-screen ones, except text glyphs.
+
+The overlay also shows frames per second and mean CPU time inside `app.draw()`.
+A frame lasts from its animation-frame timestamp to the next one, whether or not
+that one draws, so pauses between draws are not counted. The numbers update after
+every 500 ms of accumulated frame time.
+
+`make serve` makes browsers revalidate each file, so a normal reload loads the latest build.
 
 Install the browser build tools:
 
