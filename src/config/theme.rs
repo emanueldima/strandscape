@@ -23,6 +23,7 @@ pub(crate) struct Colors {
     status: Color,
     pub(crate) panel: Color,
     pub(crate) water: Color,
+    pub(crate) water_label: Color,
     pub(crate) ink: Color,
     pub(crate) muted: Color,
     pub(crate) accent: Color,

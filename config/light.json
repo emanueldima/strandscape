@@ -6,6 +6,7 @@
     "status": "#202b35",
     "panel": "#ffffff",
     "water": "#dcecf3",
+    "water_label": "#4f7f99",
     "ink": "#202b35",
     "muted": "#60717b",
     "accent": "#945209",
@@ -20,7 +21,7 @@
   },
   "opacity": {
     "tubes": 0.5,
-    "labels": 0.7,
+    "labels": 0.9,
     "places": 0.5
   }
 }

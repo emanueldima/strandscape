@@ -3,10 +3,10 @@ use {
         camera::{Camera, CameraConfig},
         composer::{Composition, Emphasis, Entry},
         config,
-        geography::TileData,
+        geography::{LabelKind, TileData},
         scene::{
-            Dot, Item, Mesh, MeshVertex, Plane, Scene, SceneConfig, Space, Sphere, Text, Transform,
-            Tube,
+            Anchor, Dot, Item, MapLabel, Mesh, MeshVertex, Plane, Scene, SceneConfig, Space,
+            Sphere, Text, Transform, Tube,
         },
         text::{FontId, TextSpec},
         tile_selection::MapFrame,
@@ -130,6 +130,8 @@ pub(crate) fn build(
             outlines.push((gap.area, gap.meshes.peak));
         }
 
+        // Event places take precedence over other names; a selected one has rank zero.
+        let event_ranks = composition.strand.len() as u32 + 1;
         for marker in &composition.places {
             let elevation = ground_height(map, config, [marker.longitude, marker.latitude])?;
             let point = projection.project(marker.latitude, marker.longitude)
@@ -153,28 +155,55 @@ pub(crate) fn build(
             }));
             // Keep names close to the right of their discs, visible above the terrain.
             bindings.insert(items.len(), Target::Place(marker.id.clone(), point));
-            text(
-                &mut items,
+            let selected = marker.emphasis == Emphasis::Selected;
+            let events = composition
+                .strand
+                .iter()
+                .filter(|entry| entry.place.as_ref().is_some_and(|p| p.id == marker.id))
+                .count() as u32;
+            let mut name = floor_text(
                 &marker.label,
-                Transform {
-                    space: Space::Overlay,
-                    offset: Vec2::new(
-                        layout.map.marker_size * 0.5 + layout.text.label_gap,
-                        layout.map.marker_size * 0.5,
-                    ),
-                    translation: point,
-                    rotation: floor_rotation,
-                    scale: Vec3::splat(layout.text.scale),
+                point,
+                MapLabel {
+                    // Where names collide, prefer the place with more events.
+                    rank: if selected { 0 } else { event_ranks - events },
+                    anchor: Anchor::TopLeft,
                 },
-                None,
                 config,
-                if marker.emphasis == Emphasis::Selected {
-                    color
-                } else {
-                    [color[0], color[1], color[2], opacity.labels]
-                },
-                Some([0.0; 4]),
+                if selected { color } else { colors.ink.linear },
             );
+            name.transform.offset = Vec2::new(
+                layout.map.marker_size * 0.5 + layout.text.label_gap,
+                layout.map.marker_size * 0.5,
+            );
+            name.background = Some([0.0; 4]);
+            items.push(Item::Text(name));
+        }
+
+        // Name cities and waters from the drawn tiles, and from the drawn part of gap sources.
+        let names = map.iter().flat_map(|tile| tile.labels.iter());
+        let gap_names = config.gaps.iter().flat_map(|gap| {
+            let labels = gap.source.labels.iter();
+            labels.filter(|label| gap.contains([label.position[0], label.position[1]]))
+        });
+        for label in names.chain(gap_names) {
+            let [longitude, latitude, elevation] = label.position;
+            // Fade other names so event places stand out.
+            let [red, green, blue, _] = match label.kind {
+                LabelKind::Place => colors.muted.linear,
+                LabelKind::Water => colors.water_label.linear,
+            };
+            items.push(Item::Text(floor_text(
+                &label.name,
+                projection.project(latitude, longitude)
+                    + Vec3::Y * (elevation as f32 * elevation_scale),
+                MapLabel {
+                    rank: event_ranks + 1 + label.rank,
+                    anchor: Anchor::Center,
+                },
+                config,
+                [red, green, blue, opacity.labels],
+            )));
         }
         Some(projection)
     } else {
@@ -344,6 +373,7 @@ pub(crate) fn build(
                 colors.muted.linear
             },
             background: Some([0.0; 4]),
+            label: None,
             layout: None,
         }));
     }
@@ -554,6 +584,12 @@ impl Gap {
             meshes: TileMeshes { meshes, peak },
         }
     }
+
+    // Report whether a longitude/latitude lies on the drawn piece.
+    fn contains(&self, point: [f64; 2]) -> bool {
+        let [west, south, east, north] = self.area.bounds();
+        (west..=east).contains(&point[0]) && (south..=north).contains(&point[1])
+    }
 }
 
 struct Projection {
@@ -595,10 +631,7 @@ fn ground_height(
     point: [f64; 2],
 ) -> Result<f64, BuildError> {
     // Only the cut piece of a gap's source is drawn.
-    let gaps = config.gaps.iter().filter(|gap| {
-        let [west, south, east, north] = gap.area.bounds();
-        (west..=east).contains(&point[0]) && (south..=north).contains(&point[1])
-    });
+    let gaps = config.gaps.iter().filter(|gap| gap.contains(point));
     map.iter()
         .chain(gaps.map(|gap| &gap.source))
         .chain(config.fallback)
@@ -741,15 +774,49 @@ fn text(
         },
         color,
         background,
+        label: None,
         layout: None,
     }));
+}
+
+// Write a map label flat on the ground, at a constant size on screen.
+fn floor_text(
+    content: &str,
+    point: Vec3,
+    label: MapLabel,
+    config: &Config<'_>,
+    color: [f32; 4],
+) -> Text {
+    let style = &config.settings.layout.text;
+    Text {
+        transform: Transform {
+            space: Space::Overlay,
+            offset: Vec2::ZERO,
+            translation: point,
+            rotation: Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+            scale: Vec3::splat(style.scale),
+        },
+        spec: TextSpec {
+            content: content.into(),
+            font: config.font,
+            size: style.size,
+            max_width: None,
+        },
+        color,
+        background: None,
+        label: Some(label),
+        layout: None,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use {
         super::*,
-        crate::{composer::Place, geography::fixture},
+        crate::{
+            composer::Place,
+            geography::{Label, fixture},
+        },
     };
 
     #[test]
@@ -784,6 +851,87 @@ mod tests {
         let rise = face[1].y - face[0].y;
         let degree = face[0].distance(Vec3::new(face[2].x, face[0].y, face[2].z));
         assert!((rise / degree - 3.0 / 111.195).abs() < 1e-4);
+    }
+
+    #[test]
+    fn event_places_outrank_names() {
+        let settings = config::load(config::Kind::Dark).unwrap();
+        let place = |id: &str, longitude| Place {
+            id: id.into(),
+            label: id.into(),
+            latitude: 40.0,
+            longitude,
+            emphasis: Emphasis::Normal,
+        };
+        let [rare, frequent] = [place("Rare", 10.0), place("Frequent", 11.0)];
+        let composition = Composition {
+            title: String::new(),
+            strand: [&rare, &frequent, &frequent]
+                .into_iter()
+                .enumerate()
+                .map(|(index, place)| Entry {
+                    id: index.to_string(),
+                    label: String::new(),
+                    date: String::new(),
+                    time: index as f64,
+                    place: Some(place.clone()),
+                    emphasis: Emphasis::Normal,
+                })
+                .collect(),
+            places: vec![rare, frequent],
+        };
+        let mut tile = fixture(
+            &[[[-180.0, -90.0, 0.0], [180.0, -90.0, 0.0], [0.0, 270.0, 0.0]]],
+            &[],
+        );
+        tile.id = TileInfo {
+            zoom: 1,
+            x: 1,
+            y: 0,
+        };
+        tile.labels = [("City", 20.0), ("Elsewhere", 100.0)]
+            .map(|(name, longitude)| Label {
+                name: name.into(),
+                kind: LabelKind::Place,
+                rank: 1,
+                position: [longitude, 40.0, 0.0],
+            })
+            .into();
+
+        // Only the western half of the tile is drawn, so "Elsewhere" is not.
+        let area = TileInfo {
+            zoom: 2,
+            x: 2,
+            y: 1,
+        };
+        let gap = Gap::build(&mut MeshCache::new(), area, &tile, &settings);
+        let output = build(
+            &mut MeshCache::new(),
+            &composition,
+            Some(&[]),
+            &Config {
+                settings: &settings,
+                font: FontId(0),
+                viewport: Vec2::new(800.0, 600.0),
+                timeline_offset: 0.0,
+                debug: Debug::Hidden,
+                gaps: &[gap],
+                fallback: &[],
+            },
+        )
+        .unwrap();
+        let mut names: Vec<_> = output
+            .scene
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Text(text) => Some((text.label?.rank, text.spec.content.as_str())),
+                _ => None,
+            })
+            .collect();
+        names.sort();
+        let names: Vec<_> = names.into_iter().map(|(_, name)| name).collect();
+        assert_eq!(names, ["Frequent", "Rare", "City"]);
     }
 
     #[test]

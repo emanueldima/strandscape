@@ -202,7 +202,7 @@ fn simplify(name: &str) -> Option<String> {
 const PLACE_LAYER: &str = "place";
 const WATER_NAME_LAYER: &str = "water_name";
 // Enough for a tile's size on screen; preparing every name would stall drawing.
-const MAX_LABELS: usize = 15;
+const MAX_LABELS: usize = 25;
 // Place ranks run from 1 for world cities to about 30 for small towns.
 const SEA_RANK: u32 = 3;
 const LAKE_RANK: u32 = 12;
@@ -351,9 +351,9 @@ mod tests {
             feature("Outside", "city", Some(1), point(-10.0)),
             feature("Москва", "city", Some(1), point(10.0)),
         ];
-        places.extend((0..20).map(|rank| {
+        places.extend((0..30).map(|rank| {
             let name = format!("Town {rank}");
-            feature(&name, "town", Some(40 - rank), point(10.0))
+            feature(&name, "town", Some(50 - rank), point(10.0))
         }));
         let line = (0..5).map(|x| [f64::from(x), 40.0, 5.0]).collect();
         let layers = [
@@ -371,7 +371,7 @@ mod tests {
         assert_eq!(labels[0].name, "Lake");
         assert_eq!(labels[0].kind, LabelKind::Water);
         assert_eq!(labels[0].position, [2.0, 40.0, 5.0]);
-        assert_eq!(labels[1].name, "Town 19");
+        assert_eq!(labels[1].name, "Town 29");
         assert!(labels.is_sorted_by_key(|label| label.rank));
     }
 

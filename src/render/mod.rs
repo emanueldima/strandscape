@@ -1,15 +1,17 @@
 mod gpu;
+mod labels;
 mod sphere;
 mod text;
 mod tube;
 
 use {
     crate::{
-        scene::{Dot, Item, Mesh, Scene, Space, Tube},
+        scene::{Anchor, Dot, Item, Mesh, Scene, Space, Text, Tube},
         text::{FontError, FontSystem, GlyphImage, GlyphKey, TextLayout},
     },
     bytemuck::{Pod, Zeroable},
-    glam::{Mat4, Vec2, Vec3},
+    glam::{Mat4, Vec2, Vec3, Vec4Swizzles},
+    labels::LabelBox,
     std::{cmp::Ordering, collections::HashMap, rc::Rc},
     thiserror::Error,
 };
@@ -94,6 +96,7 @@ impl Renderer {
             },
         };
 
+        self.place_labels(scene, clip_from_world, viewport)?;
         let lift_scale = scene.camera.lift_scale();
         let mut tubes = Vec::new();
         let mut triangles = 0;
@@ -148,9 +151,13 @@ impl Renderer {
                     tubes.push(tube.lifted(lift_scale));
                 }
                 Item::Text(text) => {
-                    let layout = self.fonts.layout(&text.spec)?;
-                    // Cache the rendered layout so picking uses the same pane bounds.
-                    text.layout = Some(layout.clone());
+                    if text.label.is_none() {
+                        // Cache the rendered layout so picking uses the same pane bounds.
+                        text.layout = Some(self.fonts.layout(&text.spec)?);
+                    }
+                    let Some(layout) = text.layout.clone() else {
+                        continue;
+                    };
                     if layout.bounds[0] == 0.0 || layout.bounds[1] == 0.0 {
                         continue;
                     }
@@ -162,8 +169,8 @@ impl Renderer {
                         }
                     }
                     list.text.runs.push(TextDraw {
+                        clip_from_local: text_matrix(text, &layout, clip_from_world, viewport),
                         layout,
-                        clip_from_local: text.transform.clip_from_local(clip_from_world, viewport),
                         color: text.color,
                         background: text.background,
                         layer: text.transform.space.into(),
@@ -185,6 +192,63 @@ impl Renderer {
         let vertices =
             list.planes.iter().map(Vec::len).sum::<usize>() + list.spheres.len() + list.tubes.len();
         Ok(triangles + vertices / 3)
+    }
+
+    // Lay out the map labels that fit on screen without overlapping; hide the others.
+    fn place_labels(
+        &mut self,
+        scene: &mut Scene,
+        clip_from_world: Mat4,
+        viewport: Vec2,
+    ) -> Result<(), RenderError> {
+        for item in &mut scene.items {
+            let Item::Text(text) = item else { continue };
+            if text.label.is_none() {
+                continue;
+            }
+            // Shaping is slow the first time, so skip labels away from the screen.
+            let anchor = text
+                .transform
+                .clip_from_local(clip_from_world, viewport)
+                .w_axis;
+            let near =
+                anchor.z == 0.0 && (anchor.xy() / anchor.w).abs().max_element() < LABEL_REACH;
+            text.layout = if near {
+                Some(self.fonts.layout(&text.spec)?)
+            } else {
+                None
+            };
+        }
+
+        let mut items = Vec::new();
+        let mut boxes = Vec::new();
+        for (index, item) in scene.items.iter().enumerate() {
+            let Item::Text(text) = item else { continue };
+            let (Some(label), Some(layout)) = (text.label, &text.layout) else {
+                continue;
+            };
+            let matrix = text_matrix(text, layout, clip_from_world, viewport);
+            let [width, height] = layout.bounds;
+            let corners = [[0.0, 0.0], [width, 0.0], [0.0, -height], [width, -height]]
+                .map(|[x, y]| matrix * Vec3::new(x, y, 0.0).extend(1.0))
+                .map(|corner| corner.xy() / corner.w * viewport * 0.5);
+            items.push(index);
+            boxes.push(LabelBox {
+                name: &text.spec.content,
+                rank: label.rank,
+                min: corners.into_iter().fold(Vec2::INFINITY, Vec2::min),
+                max: corners.into_iter().fold(Vec2::NEG_INFINITY, Vec2::max),
+            });
+        }
+        let shown = labels::select(&boxes);
+        for (position, index) in items.into_iter().enumerate() {
+            if let Item::Text(text) = &mut scene.items[index]
+                && !shown.contains(&position)
+            {
+                text.layout = None;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn prepare_meshes(&mut self, meshes: &[Rc<Mesh>]) {
@@ -273,6 +337,22 @@ const QUAD: [[f32; 2]; 6] = [
     [0.5, 0.5],
     [-0.5, 0.5],
 ];
+
+// Distance from the screen's center at which labels cannot reach it; the edge is at 1.
+const LABEL_REACH: f32 = 1.5;
+
+// Place text on screen, centering it on its point if its label asks for that.
+fn text_matrix(text: &Text, layout: &TextLayout, clip_from_world: Mat4, viewport: Vec2) -> Mat4 {
+    let matrix = text.transform.clip_from_local(clip_from_world, viewport);
+    if text
+        .label
+        .is_none_or(|label| label.anchor == Anchor::TopLeft)
+    {
+        return matrix;
+    }
+    let [width, height] = layout.bounds;
+    matrix * Mat4::from_translation(Vec3::new(-width, height, 0.0) * 0.5)
+}
 
 fn sort_tubes(tubes: &mut [Tube], clip_from_world: Mat4) {
     // Blend far tubes first, using view depth rather than distance from the eye.

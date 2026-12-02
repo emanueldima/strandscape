@@ -97,7 +97,24 @@ pub(crate) struct Text {
     pub(crate) spec: TextSpec,
     pub(crate) color: [f32; 4],
     pub(crate) background: Option<[f32; 4]>,
+    // Set for map labels, which the renderer hides when they would overlap.
+    pub(crate) label: Option<MapLabel>,
+    // Filled in by the renderer; hidden labels have none and cannot be picked.
     pub(crate) layout: Option<TextLayout>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct MapLabel {
+    // Lower is more important.
+    pub(crate) rank: u32,
+    pub(crate) anchor: Anchor,
+}
+
+// The part of a label that sits on its point. Only top-left labels can be picked.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Anchor {
+    TopLeft,
+    Center,
 }
 
 impl Scene {
@@ -1159,6 +1176,7 @@ mod tests {
                     },
                     color: [1.0; 4],
                     background,
+                    label: None,
                     layout: Some(TextLayout {
                         glyphs: Vec::new().into(),
                         bounds: [100.0, 27.0],

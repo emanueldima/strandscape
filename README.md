@@ -38,6 +38,7 @@ Information from multiple sources can be explored together, with its origins pre
 | `render::gpu` | Manage wgpu resources and frame submission. |
 | `render::sphere` | Build billboard quads and render shaded sphere surfaces with depth. |
 | `render::text` | Maintain the glyph atlas and draw text. |
+| `render::labels` | Choose the map labels to show without overlaps or repeated names. |
 | `web` | Adapt browser values to the application through a thin Wasm bridge; export the worker-side `TileWorker`. |
 | `web/app.js` | Download fonts, start the tile workers, forward browser theme preference and input, and schedule redraws. |
 | `web/tile-worker.js` | Fetch, decode, and mesh tiles off the main thread, replying with transferred bytes. |
@@ -117,6 +118,7 @@ Colors use sRGB `#RRGGBB` or `#RRGGBBAA` notation.
 `layout.map.terrain` sets `shading_scale` (world units per meter, for lighting only) and `shading` (0–1).
 The shading scale defaults to 0.02 world units per kilometer, about 57 times the true scale. Theme `colors.land`, `colors.foothill`, `colors.highland`, and `colors.peak`
 set the elevation palette.
+Theme `colors.water_label` colors sea and lake names. Theme `opacity.labels` sets the opacity of names other than event places.
 Theme `opacity.places` sets disc opacity. `layout.map.marker_size` and `layout.text.label_gap` set the disc diameter
 and name gap in CSS pixels; `layout.text.size × layout.text.scale` sets place-label font size.
 `layout.events.radius` sets event-dot radius in CSS pixels; `layout.line_width` sets
@@ -188,8 +190,12 @@ request retains all required grids while building, even with a smaller cache.
 The app fetches all four zoom-one tiles at startup and keeps them. They meet at Greenwich
 and the equator and extend to about 85° north and south, and they supply ground heights
 for places outside the drawn tiles. `Config.layers` limits which vector layers are meshed;
-the app keeps `water` and `waterway`. Rivers come as lines from zoom 4; `Terrain::stroke`
+the app keeps `water`, `waterway`, `place`, and `water_name`. Rivers come as lines from zoom 4; `Terrain::stroke`
 turns them into ribbons of water, at most 2 CSS pixels wide.
+Each tile also names up to 25 cities, towns, seas, and lakes in English, with modern names.
+Accents the font lacks are dropped (Łódź → Łódz). On each draw, `render::labels` shows the
+most important names that fit: the selected place, event places by number of events, then
+the map's own ranking. Hidden event places keep their dots.
 
 On each draw, the app asks `tile_selection` for the tiles that would show the view at full
 detail: zooms 1–10, split when wider than 768 CSS pixels, 20 tiles at most. `TileStore::plan`

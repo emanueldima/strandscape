@@ -2,6 +2,9 @@
 
 ## 2026-12-02
 
+- Request: draw rivers and names from OpenStreetMap (step 3, drawing names without overlaps).
+- `scene::Text` gained an optional `MapLabel` (rank and anchor). `Renderer::draw` lays out labels near the screen and shows those chosen by the new, pure `render::labels::select`; hidden labels lose their layout, so they cannot be picked. Sculptor names cities and waters from tiles and gaps. Event place names now follow the same rule, rank by event count, and use the stronger `ink` color. Themes gained `water_label`; `opacity.labels` now fades the other names (light: 0.7 → 0.9). Tiles carry up to 25 names instead of 15. Added selection and ranking tests.
+
 - Request: draw rivers and names from OpenStreetMap (step 2, name data; not drawn yet).
 - `tiles::Feature` gained `name` (English, else local Latin) and `rank`. `geography::TileData` carries up to 15 `Label`s per tile: cities, towns, seas, and lakes, most important first. `simplify` drops accents the map font lacks and rejects other scripts, using the new `unicode-normalization` dependency. Added label-selection, font, and round-trip tests.
 
