@@ -1,17 +1,16 @@
 mod gpu;
 mod sphere;
-mod stroke;
 mod text;
 mod tube;
 
 use {
     crate::{
-        scene::{Dot, Item, Scene, Space, Tube},
+        scene::{Dot, Item, Mesh, Scene, Space, Tube},
         text::{FontError, FontSystem, GlyphImage, GlyphKey, TextLayout},
     },
     bytemuck::{Pod, Zeroable},
     glam::{Mat4, Vec2, Vec3},
-    std::{cmp::Ordering, collections::HashMap},
+    std::{cmp::Ordering, collections::HashMap, rc::Rc},
     thiserror::Error,
 };
 
@@ -80,6 +79,7 @@ impl Renderer {
         let viewport = Vec2::new(self.viewport.width as f32, self.viewport.height as f32)
             / self.viewport.scale_factor as f32;
         let mut list = DrawList {
+            mesh_offsets: Vec::new(),
             planes: std::array::from_fn(|_| Vec::new()),
             spheres: Vec::new(),
             tubes: Vec::new(),
@@ -98,15 +98,10 @@ impl Renderer {
         // Flatten domain objects into drawing data; only the backend sees wgpu.
         for item in &mut scene.items {
             match item {
-                Item::Mesh(mesh) => {
-                    for vertex in mesh.triangles.iter().flatten() {
-                        list.planes[Layer::World as usize].push(PlaneVertex {
-                            position: (clip_from_world * vertex.position.extend(1.0)).to_array(),
-                            color: vertex.color,
-                            circle: [0.0; 2],
-                        });
-                    }
-                }
+                Item::Mesh(mesh) => list.mesh_offsets.push((
+                    list.planes[Layer::World as usize].len() as u32,
+                    self.gpu.prepare_mesh(mesh),
+                )),
                 Item::Plane(plane) => {
                     // Invisible hit areas must not draw or occlude scene geometry.
                     if plane.color[3] == 0.0 {
@@ -131,11 +126,6 @@ impl Renderer {
                     let clip_from_local = dot.transform.clip_from_local(clip_from_world, viewport);
                     list.planes[Layer::from(dot.transform.space) as usize]
                         .extend(dot_vertices(dot, clip_from_local));
-                }
-                Item::Stroke(line) => {
-                    if let Some(vertices) = stroke::build(line, clip_from_world, viewport) {
-                        list.planes[Layer::World as usize].extend(vertices);
-                    }
                 }
                 Item::Sphere(sphere) => {
                     if let Some(vertices) = sphere::build(sphere, clip_from_world, viewport) {
@@ -180,6 +170,16 @@ impl Renderer {
         self.gpu.draw(&list)
     }
 
+    pub(crate) fn prepare_meshes(&mut self, meshes: &[Rc<Mesh>]) {
+        for mesh in meshes {
+            self.gpu.prepare_mesh(mesh);
+        }
+    }
+
+    pub(crate) fn clear_meshes(&mut self) {
+        self.gpu.clear_meshes();
+    }
+
     pub(crate) fn resize(&mut self, viewport: Viewport) {
         self.viewport = viewport;
         self.gpu.resize(viewport);
@@ -191,6 +191,7 @@ impl Renderer {
 }
 
 struct DrawList {
+    mesh_offsets: Vec<(u32, usize)>,
     planes: [Vec<PlaneVertex>; 3],
     spheres: Vec<sphere::Vertex>,
     tubes: Vec<tube::Vertex>,
@@ -285,123 +286,7 @@ fn dot_vertices(dot: &Dot, clip_from_local: Mat4) -> [PlaneVertex; 6] {
 
 #[cfg(test)]
 mod tests {
-    use {
-        super::*,
-        crate::{composer, config, events, geography, text::FontId},
-    };
-
-    #[test]
-    fn map_width_stays_in_pixels() {
-        let settings = config::load(config::Kind::Dark).unwrap();
-        let mut output = crate::sculptor::build(
-            &crate::sculptor::Composition {
-                title: String::new(),
-                strand: Vec::new(),
-                map: Some(crate::sculptor::Map {
-                    bounds: crate::sculptor::Bounds {
-                        west: -1.0,
-                        east: 1.0,
-                        south: -1.0,
-                        north: 1.0,
-                    },
-                    markers: Vec::new(),
-                    rivers: vec![[[-1.0, 0.5, 0.0], [1.0, 0.5, 0.0]]],
-                    land: Vec::new(),
-                    lakes: Vec::new(),
-                }),
-            },
-            &crate::sculptor::Config {
-                settings: &settings,
-                font: FontId(0),
-                viewport: Vec2::new(800.0, 600.0),
-                timeline_offset: 0.0,
-            },
-        )
-        .unwrap();
-
-        for (physical, scale_factor) in [
-            (Vec2::new(800.0, 600.0), 1.0),
-            (Vec2::new(1600.0, 1200.0), 2.0),
-            (Vec2::new(1600.0, 900.0), 1.0),
-        ] {
-            let viewport = physical / scale_factor;
-            for _ in 0..3 {
-                let clip = output
-                    .scene
-                    .camera
-                    .clip_from_world(viewport.x / viewport.y)
-                    .unwrap();
-                let vertices = output
-                    .scene
-                    .items
-                    .iter()
-                    .find_map(|item| match item {
-                        Item::Stroke(line) if line.color == settings.theme.colors.river.linear => {
-                            stroke::build(line, clip, viewport)
-                        }
-                        _ => None,
-                    })
-                    .unwrap();
-                let [a, b] = [0, 5].map(|index| {
-                    let point = glam::Vec4::from_array(vertices[index].position);
-                    point.truncate().truncate() / point.w * physical * 0.5
-                });
-                assert!(
-                    (a.distance(b) / scale_factor - 1.0).abs() < 0.001,
-                    "map width: {} CSS px",
-                    a.distance(b) / scale_factor
-                );
-                output.scene.camera.zoom(-100.0);
-                output.scene.camera.orbit(Vec2::new(0.1, 0.1));
-            }
-        }
-    }
-
-    #[test]
-    fn world_fits_vertex_buffer() {
-        let settings = config::load(config::Kind::Light).unwrap();
-        let geography = geography::Dataset::parse(geography::Sources {
-            land: include_bytes!("../../data/land.geojson"),
-            lakes: include_bytes!("../../data/lakes.geojson"),
-            rivers: include_bytes!("../../data/rivers.geojson"),
-            terrain: include_bytes!("../../data/terrain.bin"),
-            sample_step: settings.layout.map.terrain.sample_step,
-        })
-        .unwrap();
-        let dataset = events::Dataset::parse(include_bytes!("../../data/einstein.json")).unwrap();
-        let output = composer::build(
-            &dataset,
-            &composer::Config {
-                settings: &settings,
-                selected: None,
-                geography: &geography,
-                font: FontId(0),
-                viewport: Vec2::new(1280.0, 850.0),
-                timeline_offset: 0.0,
-            },
-        )
-        .unwrap();
-
-        // Check the upload budget without allocating the full expanded drawing buffer.
-        let vertices: usize = output
-            .scene
-            .items
-            .iter()
-            .map(|item| match item {
-                Item::Mesh(mesh) => mesh.triangles.len() * 3,
-                Item::Plane(plane) if plane.color[3] > 0.0 => QUAD.len(),
-                Item::Dot(dot) => dot_vertices(dot, Mat4::IDENTITY).len(),
-                Item::Stroke(_) => QUAD.len() * 3,
-                _ => 0,
-            })
-            .sum();
-        let bytes = vertices * std::mem::size_of::<PlaneVertex>();
-        let limit = wgpu::Limits::downlevel_webgl2_defaults().max_buffer_size;
-        assert!(
-            bytes as u64 <= limit,
-            "world vertex buffer needs {bytes} bytes; limit is {limit}"
-        );
-    }
+    use super::*;
 
     #[test]
     fn dots_use_covering_quads() {

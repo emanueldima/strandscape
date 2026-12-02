@@ -36,6 +36,10 @@ impl Camera {
         camera
     }
 
+    pub(crate) fn distance(&self) -> f32 {
+        self.position.distance(self.focus)
+    }
+
     pub(crate) fn orbit(&mut self, delta: Vec2) {
         if !delta.is_finite() || delta == Vec2::ZERO {
             return;
@@ -101,14 +105,14 @@ impl Camera {
     }
 
     pub(crate) fn zoom_at(&mut self, scroll: f32, anchor: Vec3) {
-        let distance = self.position.distance(self.focus);
+        let distance = self.distance();
         self.zoom(scroll);
         if !anchor.is_finite() || distance <= f32::EPSILON {
             return;
         }
 
         // Scale about the surface anchor so its projected position stays fixed.
-        let scale = self.position.distance(self.focus) / distance;
+        let scale = self.distance() / distance;
         let movement = (anchor - self.focus) * (1.0 - scale);
         self.position += movement;
         self.focus += movement;

@@ -1,6 +1,44 @@
 # Changelog
 
+## 2026-12-01
+
+- Request: stop the FPS drop to ~1 when the zoom level changes; move tile loading into a Web Worker.
+- Tile fetch, decode, and meshing (0.35–1 s per zoom-two tile natively) now run in `web/tile-worker.js`, a second instance of the same Wasm bundle. `geography::TileLoader` posts `[zoom, x, y]` and decodes the reply; `geography::{encode, decode}` pack `TileData` as length-prefixed native-endian arrays, using new `Mesh`/`Terrain` `encode`/`decode` that keep terrain fields private. `tiles::browser` uses the global `fetch`, since workers have no `window`. `App::create` and `WebApp.create` take the worker. Mesh coloring and GPU upload stay on the main thread. Added round-trip and truncation tests.
+
+- Request: fix the failing `buffered_vertex_at_grid_edge` test (`MissingElevation`).
+- Tile preparation now requests elevation tiles for the four pixel centers `Frame::lift` samples around each vertex, including their zero-weight neighbors. Buffered vertices in a neighbor's last pixel column no longer miss the next elevation tile. APIs unchanged.
+
+- Keep the displayed tile set until the entire replacement view is ready. Stage one tile’s meshes and GPU buffers per redraw and reuse them across level changes within the current theme.
+
+- At 2× initial zoom, visible z1 parents switch to z2 when all four children are ready. Each redraw uses the current camera, and zooming out restores the coarse tiles.
+
+- Replaced merged map data with one geography fetch per tile. Sculptor reads shared terrain and water meshes directly and samples marker heights on the active terrain.
+
+- Removed the tile preview switch and overlay. The main view logs visible tile IDs to the debug console when the selection changes.
+
+- Raised the timeline by 4 CSS pixels for clearance above the map credits.
+
+- Moved the map credits to the bottom right with small, muted links in both themes.
+
+- Added a visible tile count and XYZ IDs at `/?tiles`. The selector uses the current camera and the map frame from sculptor while all four tiles stay loaded.
+
+- Replaced the bundled map with the four zoom-one tiles at startup. Geography prepares terrain, water, and place heights once. Removed the static map assets, preparation script, river strokes, and map-mode switch.
+
+- Corrected the inflated FPS reading. The browser now measures animation-frame intervals during interaction, displays CPU draw time separately, and restarts sampling after idle.
+
+- To improve four-tile pan performance, the renderer uploads map meshes on startup and theme changes. The vertex shader projects their world positions using a camera uniform on each draw.
+
+- Added the four-tile world preview at `/?map=tile-z1`. Both previews share a fixed-zoom loader that merges terrain and water and samples place heights from the covering tile.
+
+- Updated the browser FPS counter to exclude time between redraws and retain its last reading while idle.
+
+- Added the requested browser preview at `/?map=tile`. Geography loads world tile 0/0/0 once for terrain, water polygons, and place heights. The preview uses the existing camera and renderer and includes source credits.
+- A live preview regression exposed buffered polar features requesting elevations beyond the grid. Tile preparation now requests the same edge samples the mesher uses.
+
 ## 2026-11-30
+
+- Request: separate event composition from map preparation before integrating tiles.
+- Composer now owns map-independent event/place types and returns ordered events, distinct places, and selection emphasis. App coordinates composer, geography, and sculptor; geography prepares map layers and coordinate-specific ground heights, and sculptor combines both inputs. Moved scene integration checks to app, updated composition/map checks and architecture documentation; bundled map rendering and camera preservation remain.
 
 - Request: remove coastlines and their supporting code.
 - Removed the bundled coastline dataset, loading, geography/composition fields, rendering, and width/color settings. Updated river-only checks and documentation; shared river geometry and strokes remain.

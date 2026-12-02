@@ -1,47 +1,75 @@
 use {
     crate::{
-        composer::{self, Target as Subject},
-        config,
+        composer, config,
         events::{self, Dataset},
         geography,
-        render::{RenderConfig, RenderError, Renderer},
-        text::{FontConfig, FontError, FontId, FontSystem},
+        render::{RenderError, Renderer},
+        sculptor::{self, Target as Subject},
+        text::{FontError, FontId},
+        tile_selection::{self, SelectError, TileDetail},
+        tiles::TileInfo,
     },
     glam::{Vec2, Vec3},
+    std::{cell::RefCell, collections::BTreeMap, rc::Rc},
     thiserror::Error,
 };
 
-pub(crate) use crate::render::{Target, Viewport};
+#[cfg(target_arch = "wasm32")]
+pub(crate) use crate::render::Target;
+pub(crate) use crate::render::Viewport;
+#[cfg(target_arch = "wasm32")]
+use crate::{
+    render::RenderConfig,
+    text::{FontConfig, FontSystem},
+};
 
 pub(crate) struct App {
     settings: config::Config,
     dataset: Dataset,
-    geography: geography::Dataset,
-    output: composer::Output,
+    geography: Vec<geography::TileData>,
+    initial_distance: f32,
+    tiles: Rc<RefCell<TileStore>>,
+    mesh_cache: sculptor::MeshCache,
+    next_tile: Option<TileInfo>,
+    output: sculptor::Output,
     renderer: Renderer,
     viewport: Vec2,
     selected: Option<String>,
 }
 
+struct TileStore {
+    loaded: BTreeMap<TileInfo, geography::TileData>,
+    #[cfg(target_arch = "wasm32")]
+    loader: Option<geography::TileLoader>,
+    failed: Vec<TileInfo>,
+}
+
 #[derive(Debug, Error)]
 pub(crate) enum AppError {
+    #[error(transparent)]
+    Selection(#[from] SelectError),
     #[error(transparent)]
     Config(#[from] config::ConfigError),
     #[error(transparent)]
     Events(#[from] events::DataError),
+    #[cfg(target_arch = "wasm32")]
     #[error(transparent)]
-    Geography(#[from] geography::DataError),
+    Geography(#[from] geography::TileError),
     #[error(transparent)]
     Font(#[from] FontError),
     #[error(transparent)]
     Compose(#[from] composer::ComposeError),
     #[error(transparent)]
     Render(#[from] RenderError),
+    #[error(transparent)]
+    Scene(#[from] sculptor::BuildError),
 }
 
 impl App {
+    #[cfg(target_arch = "wasm32")]
     pub(crate) async fn create(
         target: Target,
+        worker: web_sys::Worker,
         font_bytes: Vec<u8>,
         viewport: Viewport,
         preference: &str,
@@ -54,21 +82,31 @@ impl App {
         })?;
 
         let dataset = Dataset::parse(include_bytes!("../data/einstein.json"))?;
-        let geography = geography::Dataset::parse(geography::Sources {
-            land: include_bytes!("../data/land.geojson"),
-            lakes: include_bytes!("../data/lakes.geojson"),
-            rivers: include_bytes!("../data/rivers.geojson"),
-            terrain: include_bytes!("../data/terrain.bin"),
-            sample_step: settings.layout.map.terrain.sample_step,
-        })?;
+        let composition = composer::build(&dataset, None)?;
+        let mut loader = geography::TileLoader::new(worker);
+        let mut geography = Vec::new();
+        for y in 0..1 << WORLD_ZOOM {
+            for x in 0..1 << WORLD_ZOOM {
+                geography.push(
+                    loader
+                        .load(TileInfo {
+                            zoom: WORLD_ZOOM,
+                            x,
+                            y,
+                        })
+                        .await?,
+                );
+            }
+        }
         let size = (Vec2::new(viewport.width as f32, viewport.height as f32)
             / viewport.scale_factor as f32)
             .max(Vec2::ONE);
-        let output = composer::build(
-            &dataset,
-            &composer::Config {
+        let mut mesh_cache = sculptor::MeshCache::new();
+        let output = build_scene(
+            &mut mesh_cache,
+            &composition,
+            &SceneConfig {
                 settings: &settings,
-                selected: None,
                 geography: &geography,
                 font: FONT,
                 viewport: size,
@@ -88,7 +126,15 @@ impl App {
             Self {
                 settings,
                 dataset,
+                tiles: Rc::new(RefCell::new(TileStore {
+                    loaded: geography.iter().map(|t| (t.id, t.clone())).collect(),
+                    loader: Some(loader),
+                    failed: Vec::new(),
+                })),
                 geography,
+                mesh_cache,
+                next_tile: None,
+                initial_distance: output.scene.camera.distance(),
                 output,
                 renderer,
                 viewport: size,
@@ -100,15 +146,117 @@ impl App {
 
     pub(crate) fn set_theme(&mut self, preference: &str) -> Result<String, AppError> {
         self.settings = config::load(preference.parse().map_err(config::ConfigError::from)?)?;
+        self.mesh_cache.clear();
+        self.renderer.clear_meshes();
         self.rebuild(self.output.timeline.offset)?;
         self.renderer
             .set_background(self.settings.theme.colors.background.linear.map(f64::from));
         Ok(self.settings.theme.page_css())
     }
 
-    pub(crate) fn draw(&mut self) -> Result<(), AppError> {
+    pub(crate) fn draw(&mut self) -> Result<bool, AppError> {
+        let parents = if self.output.scene.camera.distance() * DETAIL_SCALE <= self.initial_distance
+        {
+            self.select_tiles(WORLD_ZOOM)?
+        } else {
+            Vec::new()
+        };
+        let (active, next) = self.tiles.borrow().plan(&parents);
+        self.next_tile = next;
+        let Some(active) = active else {
+            self.renderer.draw(&mut self.output.scene)?;
+            return Ok(false);
+        };
+        // Stage at most one tile per frame while the previous set remains interactive.
+        if let Some(id) = active.iter().find(|id| !self.mesh_cache.contains_key(id)) {
+            self.renderer.draw(&mut self.output.scene)?;
+            let tile = sculptor::TileMeshes::build(&self.tiles.borrow().loaded[id], &self.settings);
+            self.renderer.prepare_meshes(&tile.meshes);
+            self.mesh_cache.insert(*id, tile);
+            return Ok(true);
+        }
+        if !self
+            .geography
+            .iter()
+            .map(|t| t.id)
+            .eq(active.iter().copied())
+        {
+            let geography = active
+                .iter()
+                .map(|id| self.tiles.borrow().loaded[id].clone())
+                .collect();
+            let previous = std::mem::replace(&mut self.geography, geography);
+            if let Err(error) = self.rebuild(self.output.timeline.offset) {
+                self.geography = previous;
+                return Err(error);
+            }
+        }
         self.renderer.draw(&mut self.output.scene)?;
-        Ok(())
+        Ok(false)
+    }
+
+    pub(crate) fn visible_tiles(&self) -> Result<Vec<String>, SelectError> {
+        let mut visible = Vec::new();
+        for zoom in WORLD_ZOOM..=WORLD_ZOOM + 1 {
+            if !self.geography.iter().any(|tile| tile.id.zoom == zoom) {
+                continue;
+            }
+            for id in self.select_tiles(zoom)? {
+                if self.geography.iter().any(|tile| tile.id == id) {
+                    visible.push(format!("{}/{}/{}", id.zoom, id.x, id.y));
+                }
+            }
+        }
+        Ok(visible)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn fetch_next(
+        &mut self,
+    ) -> Option<impl Future<Output = Result<(), geography::TileError>> + 'static> {
+        let id = self.next_tile.take()?;
+        let tiles = Rc::clone(&self.tiles);
+        let mut loader = tiles.borrow_mut().loader.take()?;
+        // Own the loader across the await so camera events can keep borrowing App.
+        Some(async move {
+            let result = loader.load(id).await;
+            let mut store = tiles.borrow_mut();
+            store.loader = Some(loader);
+            match result {
+                Ok(tile) => {
+                    store.loaded.insert(id, tile);
+                    Ok(())
+                }
+                Err(error) => {
+                    store.failed.push(id);
+                    Err(error)
+                }
+            }
+        })
+    }
+
+    pub(crate) fn retry_tiles(&mut self) {
+        self.tiles.borrow_mut().failed.clear();
+    }
+
+    fn select_tiles(&self, zoom: u8) -> Result<Vec<TileInfo>, SelectError> {
+        let Some(frame) = &self.output.map_frame else {
+            return Ok(Vec::new());
+        };
+        let clip = self
+            .output
+            .scene
+            .camera
+            .clip_from_world(self.viewport.x / self.viewport.y)
+            .ok_or(SelectError::InvalidView)?;
+        tile_selection::select_tiles(
+            clip,
+            frame,
+            &TileDetail {
+                zoom,
+                max_tiles: 1 << (2 * zoom),
+            },
+        )
     }
 
     pub(crate) fn resize(&mut self, viewport: Viewport) -> Result<(), AppError> {
@@ -189,11 +337,11 @@ impl App {
 
 impl App {
     fn rebuild(&mut self, timeline_offset: f32) -> Result<(), AppError> {
-        let output = composer::build(
-            &self.dataset,
-            &composer::Config {
+        let output = build_scene(
+            &mut self.mesh_cache,
+            &composer::build(&self.dataset, self.selected.as_deref())?,
+            &SceneConfig {
                 settings: &self.settings,
-                selected: self.selected.as_deref(),
                 geography: &self.geography,
                 font: FONT,
                 viewport: self.viewport,
@@ -202,10 +350,1007 @@ impl App {
         )?;
         // Resize, selection, and timeline scrolling preserve the user's camera.
         self.output.scene.items = output.scene.items;
+        self.output.map_frame = output.map_frame;
         self.output.bindings = output.bindings;
         self.output.timeline = output.timeline;
         Ok(())
     }
 }
 
+impl TileStore {
+    fn plan(&self, visible_parents: &[TileInfo]) -> (Option<Vec<TileInfo>>, Option<TileInfo>) {
+        let mut active = Vec::new();
+        let mut next = None;
+        let mut ready = true;
+        for y in 0..1 << WORLD_ZOOM {
+            for x in 0..1 << WORLD_ZOOM {
+                let parent = TileInfo {
+                    zoom: WORLD_ZOOM,
+                    x,
+                    y,
+                };
+                if visible_parents.contains(&parent) {
+                    let children = [0, 1, 2, 3].map(|i| TileInfo {
+                        zoom: parent.zoom + 1,
+                        x: x * 2 + i % 2,
+                        y: y * 2 + i / 2,
+                    });
+                    if children.iter().all(|id| self.loaded.contains_key(id)) {
+                        active.extend(children);
+                        continue;
+                    }
+                    ready = false;
+                    if next.is_none() {
+                        next = children
+                            .into_iter()
+                            .find(|id| !self.loaded.contains_key(id) && !self.failed.contains(id));
+                    }
+                }
+                active.push(parent);
+            }
+        }
+        (ready.then_some(active), next)
+    }
+}
+
+const DETAIL_SCALE: f32 = 2.0;
+const WORLD_ZOOM: u8 = 1;
 const FONT: FontId = FontId(0);
+
+struct SceneConfig<'a> {
+    settings: &'a config::Config,
+    geography: &'a [geography::TileData],
+    font: FontId,
+    viewport: Vec2,
+    timeline_offset: f32,
+}
+
+// Assemble independent inputs here so composer only handles event semantics.
+fn build_scene(
+    cache: &mut sculptor::MeshCache,
+    composition: &composer::Composition,
+    config: &SceneConfig<'_>,
+) -> Result<sculptor::Output, AppError> {
+    Ok(sculptor::build(
+        cache,
+        composition,
+        (!composition.places.is_empty()).then_some(config.geography),
+        &sculptor::Config {
+            settings: config.settings,
+            font: config.font,
+            viewport: config.viewport,
+            timeline_offset: config.timeline_offset,
+        },
+    )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        crate::{
+            scene::{Item, Space},
+            sculptor::Target,
+        },
+    };
+
+    #[test]
+    fn swaps_ready_visible_tiles() {
+        let mut store = TileStore {
+            loaded: BTreeMap::new(),
+            #[cfg(target_arch = "wasm32")]
+            source: None,
+            failed: Vec::new(),
+        };
+        let (world, next) = store.plan(&[]);
+        let world = world.unwrap();
+        assert_eq!(world.len(), 4);
+        assert!(next.is_none());
+        let parent = world[1];
+        for i in 0..4 {
+            let (active, next) = store.plan(&[parent]);
+            assert!(active.is_none());
+            let id = next.unwrap();
+            assert_eq!(
+                id,
+                TileInfo {
+                    zoom: 2,
+                    x: parent.x * 2 + i % 2,
+                    y: parent.y * 2 + i / 2
+                }
+            );
+            store.failed.push(id);
+            let (fallback, retry) = store.plan(&[parent]);
+            assert!(fallback.is_none());
+            assert_ne!(retry, Some(id));
+            store.failed.clear();
+            let mut tile = geography::fixture(&[], &[]);
+            tile.id = id;
+            store.loaded.insert(id, tile);
+        }
+        // A complete family must wait for the other visible families.
+        assert!(store.plan(&[parent, world[0]]).0.is_none());
+        // A late completion after zoom-out or pan only warms the cache.
+        assert_eq!(store.plan(&[]), (Some(world.clone()), None));
+        assert!(store.plan(&[world[0]]).0.is_none());
+        let (active, next) = store.plan(&[parent]);
+        assert!(next.is_none());
+        let active = active.unwrap();
+        assert_eq!(active.len(), 7);
+        assert!(!active.contains(&parent));
+        assert!(store.loaded.keys().all(|id| active.contains(id)));
+    }
+
+    #[test]
+    fn revisiting_reuses_meshes() {
+        let settings = config::load(config::Kind::Light).unwrap();
+        let data = Dataset::parse(include_bytes!("../data/einstein.json")).unwrap();
+        let composition = composer::build(&data, None).unwrap();
+        let base = geography();
+        let mut detail = base.clone();
+        detail[0].id.zoom += 1;
+        let mut cache = sculptor::MeshCache::new();
+        let mut render = |tiles: &[geography::TileData]| {
+            let output = build_scene(
+                &mut cache,
+                &composition,
+                &SceneConfig {
+                    settings: &settings,
+                    geography: tiles,
+                    font: FONT,
+                    viewport: Vec2::new(800.0, 600.0),
+                    timeline_offset: 0.0,
+                },
+            )
+            .unwrap();
+            output
+                .scene
+                .items
+                .into_iter()
+                .find_map(|item| match item {
+                    Item::Mesh(mesh) => Some(mesh),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let original = render(&base);
+        assert!(!Rc::ptr_eq(&original, &render(&detail)));
+        assert!(Rc::ptr_eq(&original, &render(&base)));
+    }
+
+    #[test]
+    fn places_use_transparent_discs() {
+        for kind in [config::Kind::Dark, config::Kind::Light] {
+            let settings = config::load(kind).unwrap();
+            let data = Dataset::parse(include_bytes!("../data/einstein.json")).unwrap();
+            let geography = geography();
+            let output = build_scene(
+                &mut sculptor::MeshCache::new(),
+                &composer::build(&data, Some("einstein-miracle-year")).unwrap(),
+                &SceneConfig {
+                    settings: &settings,
+                    geography: &geography,
+                    font: FontId(0),
+                    viewport: Vec2::new(800.0, 600.0),
+                    timeline_offset: 0.0,
+                },
+            )
+            .unwrap();
+            for (index, target) in &output.bindings {
+                let Target::Place(_, point) = target else {
+                    continue;
+                };
+                if matches!(&output.scene.items[*index], Item::Text(_)) {
+                    continue;
+                }
+                let Item::Dot(dot) = &output.scene.items[*index] else {
+                    panic!("place marker must be a disc")
+                };
+                assert_eq!(dot.radius, settings.layout.map.marker_size * 0.5);
+                assert_eq!(dot.color[3], 0.5);
+                assert_eq!(dot.transform.translation, *point);
+                assert_eq!(dot.transform.space, Space::Overlay);
+                let Item::Text(label) = &output.scene.items[index + 1] else {
+                    panic!("missing place name")
+                };
+                assert_eq!(label.transform.space, Space::Overlay);
+                assert_eq!(label.transform.translation, *point);
+                assert_eq!(
+                    label.transform.offset,
+                    Vec2::new(dot.radius + settings.layout.text.label_gap, dot.radius)
+                );
+                assert!(settings.layout.text.label_gap < dot.radius);
+            }
+        }
+    }
+
+    #[test]
+    fn terrain_preserves_event_heights() {
+        let settings = config::load(config::Kind::Light).unwrap();
+        let data = Dataset::parse(include_bytes!("../data/einstein.json")).unwrap();
+        let geography = geography();
+        let output = build_scene(
+            &mut sculptor::MeshCache::new(),
+            &composer::build(&data, None).unwrap(),
+            &SceneConfig {
+                settings: &settings,
+                geography: &geography,
+                font: FontId(0),
+                viewport: Vec2::new(1280.0, 800.0),
+                timeline_offset: 0.0,
+            },
+        )
+        .unwrap();
+        let start = data
+            .events
+            .iter()
+            .map(|event| event.date.value)
+            .fold(f64::INFINITY, f64::min);
+        let end = data
+            .events
+            .iter()
+            .map(|event| event.date.value)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let style = &settings.layout;
+        let mut highest = 0.0_f32;
+        for (index, item) in output.scene.items.iter().enumerate() {
+            match item {
+                Item::Sphere(sphere) => {
+                    let Target::Entry(id) = &output.bindings[&index] else {
+                        panic!("missing event")
+                    };
+                    let event = data.events.iter().find(|event| &event.id == id).unwrap();
+                    let expected = style.events.height_base
+                        + ((event.date.value - start) / (end - start)) as f32
+                            * style.events.height_span;
+                    assert_eq!(sphere.center.y, expected);
+                }
+                Item::Mesh(mesh) => {
+                    assert!(!output.bindings.contains_key(&index));
+                    for vertex in mesh.triangles.iter().flatten() {
+                        highest = highest.max(vertex.position.y);
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(highest > 1_000.0 * style.map.terrain.elevation_scale);
+        assert!(highest < style.events.height_base);
+    }
+
+    #[test]
+    fn light_events_are_blue() {
+        let settings = config::load(config::Kind::Light).unwrap();
+        let data = Dataset::parse(include_bytes!("../data/einstein.json")).unwrap();
+        let geography = geography();
+        let selected = "einstein-miracle-year";
+        let output = build_scene(
+            &mut sculptor::MeshCache::new(),
+            &composer::build(&data, Some(selected)).unwrap(),
+            &SceneConfig {
+                settings: &settings,
+                geography: &geography,
+                font: FontId(0),
+                viewport: Vec2::new(800.0, 500.0),
+                timeline_offset: 0.0,
+            },
+        )
+        .unwrap();
+        let mut world = 0;
+        let mut hud = 0;
+        let mut red = 0;
+        let mut blue = 0;
+        for (index, target) in &output.bindings {
+            let Target::Entry(id) = target else { continue };
+            let color = match &output.scene.items[*index] {
+                Item::Sphere(sphere) => {
+                    world += 1;
+                    sphere.color
+                }
+                Item::Dot(dot) => {
+                    hud += 1;
+                    dot.color
+                }
+                _ => continue,
+            };
+            if id == selected {
+                assert!(
+                    color[0] > 0.5 && color[2] < 0.1,
+                    "selected event must be red"
+                );
+                red += 1;
+            } else {
+                assert!(
+                    color[2] > 0.5 && color[0] < 0.1,
+                    "ordinary event must be blue"
+                );
+                blue += 1;
+            }
+        }
+        assert!(world > 0 && hud > 0 && blue > 0);
+        assert_eq!(red, 2);
+        let Item::Text(title) = &output.scene.items[0] else {
+            panic!("missing title")
+        };
+        assert_eq!(title.color, settings.theme.colors.ink.linear);
+    }
+
+    #[test]
+    fn themes_preserve_geometry() {
+        let data = Dataset::parse(include_bytes!("../data/einstein.json")).unwrap();
+        let geography = geography();
+        let output = |kind| {
+            let settings = config::load(kind).unwrap();
+            build_scene(
+                &mut sculptor::MeshCache::new(),
+                &composer::build(&data, Some("einstein-miracle-year")).unwrap(),
+                &SceneConfig {
+                    settings: &settings,
+                    geography: &geography,
+                    font: FontId(0),
+                    viewport: Vec2::new(800.0, 500.0),
+                    timeline_offset: 50.0,
+                },
+            )
+            .unwrap()
+        };
+        let dark = output(config::Kind::Dark);
+        let light = output(config::Kind::Light);
+        assert_eq!(dark.scene.items.len(), light.scene.items.len());
+        assert_eq!(dark.bindings.len(), light.bindings.len());
+        assert_eq!(dark.timeline.offset, light.timeline.offset);
+        assert_eq!(
+            dark.scene.camera.clip_from_world(1.6),
+            light.scene.camera.clip_from_world(1.6)
+        );
+        for (dark, light) in dark.scene.items.iter().zip(&light.scene.items) {
+            match (dark, light) {
+                (Item::Mesh(a), Item::Mesh(b)) => {
+                    assert_eq!(a.triangles.len(), b.triangles.len());
+                    for (a, b) in a
+                        .triangles
+                        .iter()
+                        .flatten()
+                        .zip(b.triangles.iter().flatten())
+                    {
+                        assert_eq!(a.position, b.position);
+                        assert_ne!(a.color, b.color);
+                    }
+                }
+                (Item::Sphere(a), Item::Sphere(b)) => {
+                    assert_eq!(a.center, b.center);
+                    assert_eq!(a.radius, b.radius);
+                    assert_ne!(a.color, b.color);
+                }
+                (Item::Text(a), Item::Text(b)) => {
+                    assert_eq!(a.transform.matrix(), b.transform.matrix());
+                    assert_eq!(a.spec.size, b.spec.size);
+                    assert_eq!(a.spec.content, b.spec.content);
+                    assert_ne!(a.color, b.color);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn layout_controls_scene_sizes() {
+        let data = Dataset::parse(include_bytes!("../data/einstein.json")).unwrap();
+        let geography = geography();
+        let mut settings = config::load(config::Kind::Light).unwrap();
+        settings.layout.events.radius = 5.0;
+        settings.layout.line_width = 3.0;
+        settings.layout.timeline.label_size = 18.0;
+        settings.theme.opacity.tubes = 0.8;
+        let output = build_scene(
+            &mut sculptor::MeshCache::new(),
+            &composer::build(&data, None).unwrap(),
+            &SceneConfig {
+                settings: &settings,
+                geography: &geography,
+                font: FontId(0),
+                viewport: Vec2::new(800.0, 500.0),
+                timeline_offset: 0.0,
+            },
+        )
+        .unwrap();
+        for item in &output.scene.items {
+            match item {
+                Item::Sphere(sphere) => assert_eq!(sphere.radius, 5.0),
+                Item::Tube(tube) => {
+                    assert_eq!(tube.radius, 1.5);
+                    assert_eq!(tube.color[3], 0.8);
+                }
+                Item::Text(text)
+                    if text.transform.space == Space::Hud && text.spec.content != data.title =>
+                {
+                    assert_eq!(text.spec.size, 18.0);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn initial_view_fits_places() {
+        let settings = config::load(config::Kind::Dark).unwrap();
+        let data = Dataset::parse(include_bytes!("../data/einstein.json")).unwrap();
+        let geography = geography();
+        for viewport in [
+            Vec2::new(1280.0, 400.0),
+            Vec2::new(800.0, 500.0),
+            Vec2::new(390.0, 844.0),
+        ] {
+            let output = build_scene(
+                &mut sculptor::MeshCache::new(),
+                &composer::build(&data, None).unwrap(),
+                &SceneConfig {
+                    settings: &settings,
+                    geography: &geography,
+                    font: FontId(0),
+                    viewport,
+                    timeline_offset: 0.0,
+                },
+            )
+            .unwrap();
+            let clip = output
+                .scene
+                .camera
+                .clip_from_world(viewport.x / viewport.y)
+                .unwrap();
+            for (index, target) in &output.bindings {
+                let point = match target {
+                    Target::Place(_, point) => *point,
+                    Target::Entry(_) => match &output.scene.items[*index] {
+                        Item::Sphere(sphere) => sphere.center,
+                        _ => continue,
+                    },
+                };
+                let point = clip.project_point3(point);
+                let pixel =
+                    Vec2::new((point.x + 1.0) * viewport.x, (1.0 - point.y) * viewport.y) * 0.5;
+                assert!(
+                    pixel.x >= 24.0 && pixel.x <= viewport.x - 24.0,
+                    "{pixel:?} in {viewport:?}"
+                );
+                assert!(
+                    pixel.y >= 52.0 && pixel.y <= output.timeline.top - 24.0,
+                    "{pixel:?} in {viewport:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn build_preserves_ids() {
+        let settings = config::load(config::Kind::Dark).unwrap();
+        let data = Dataset::parse(include_bytes!("../data/einstein.json")).unwrap();
+        let geography = geography();
+        let output = build_scene(
+            &mut sculptor::MeshCache::new(),
+            &composer::build(&data, None).unwrap(),
+            &SceneConfig {
+                settings: &settings,
+                geography: &geography,
+                font: FontId(0),
+                viewport: Vec2::new(800.0, 500.0),
+                timeline_offset: 0.0,
+            },
+        )
+        .unwrap();
+        let events: std::collections::BTreeSet<_> = output
+            .bindings
+            .values()
+            .filter_map(|target| match target {
+                Target::Entry(id) => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(events.len(), data.events.len());
+        assert!(events.contains("einstein-nobel"));
+        assert_eq!(
+            output
+                .bindings
+                .values()
+                .filter(|target| matches!(target, Target::Place(_, _)))
+                .count(),
+            18
+        );
+        for (index, target) in &output.bindings {
+            let Target::Place(id, point) = target else {
+                continue;
+            };
+            let place = data
+                .events
+                .iter()
+                .filter_map(|event| event.place.as_ref())
+                .find(|place| &place.id == id)
+                .unwrap();
+            let label_index = if matches!(&output.scene.items[*index], Item::Text(_)) {
+                *index
+            } else {
+                index + 1
+            };
+            assert!(
+                matches!(&output.bindings[&label_index], Target::Place(label_id, label_point)
+                if label_id == id && label_point == point)
+            );
+            let crate::scene::Item::Text(text) = &output.scene.items[label_index] else {
+                panic!("expected place label");
+            };
+            assert_eq!(text.spec.content, place.name);
+            assert_eq!(text.background, Some([0.0; 4]));
+            assert!(text.transform.translation.y > 0.0 && text.transform.translation.y < 0.1);
+            assert!((text.transform.rotation * glam::Vec3::Z).abs_diff_eq(glam::Vec3::Y, 0.001));
+            assert_eq!(
+                output
+                    .scene
+                    .items
+                    .iter()
+                    .filter(|item| matches!(item,
+                crate::scene::Item::Text(label) if label.spec.content == place.name))
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn place_labels_pick_their_place() {
+        let settings = config::load(config::Kind::Dark).unwrap();
+        let mut data = Dataset::parse(include_bytes!("../data/einstein.json")).unwrap();
+        let geography = geography();
+        data.events
+            .retain(|event| event.place.as_ref().is_some_and(|place| place.id == "ulm"));
+        let viewport = Vec2::new(1280.0, 800.0);
+        let mut output = build_scene(
+            &mut sculptor::MeshCache::new(),
+            &composer::build(&data, None).unwrap(),
+            &SceneConfig {
+                settings: &settings,
+                geography: &geography,
+                font: FontId(0),
+                viewport,
+                timeline_offset: 0.0,
+            },
+        )
+        .unwrap();
+        let (index, label) = output
+            .scene
+            .items
+            .iter_mut()
+            .enumerate()
+            .find_map(|(index, item)| match item {
+                Item::Text(text) if text.transform.space == Space::Overlay => Some((index, text)),
+                _ => None,
+            })
+            .unwrap();
+        label.layout = Some(crate::text::TextLayout {
+            glyphs: Vec::new().into(),
+            bounds: [100.0, 27.0],
+        });
+        let transform = label.transform;
+        let Target::Place(_, place) = output.bindings[&index] else {
+            unreachable!()
+        };
+
+        for orbit in [Vec2::ZERO, Vec2::new(0.2, 0.25)] {
+            output.scene.camera.orbit(orbit);
+            let mut expected = None;
+            for scroll in [0.0, -500.0, 900.0] {
+                output.scene.camera.zoom(scroll);
+                let projection = output
+                    .scene
+                    .camera
+                    .clip_from_world(viewport.x / viewport.y)
+                    .unwrap();
+                let clip = transform.clip_from_local(projection, viewport);
+                let anchor = projection.project_point3(place);
+                let origin = clip.project_point3(glam::Vec3::ZERO);
+                let offset = (origin - anchor).truncate() * viewport * 0.5;
+                if let Some(expected) = expected {
+                    assert!(offset.abs_diff_eq(expected, 0.001));
+                } else if orbit == Vec2::ZERO {
+                    assert!(offset.abs_diff_eq(transform.offset, 0.001));
+                    let width = (clip.project_point3(glam::Vec3::X * 100.0) - origin).truncate()
+                        * viewport
+                        * 0.5;
+                    assert!((width.length() - 100.0 * settings.layout.text.scale).abs() < 0.001);
+                }
+                expected = Some(offset);
+
+                let point = clip
+                    .project_point3(glam::Vec3::new(50.0, -13.5, 0.0))
+                    .truncate();
+                let hit = output
+                    .scene
+                    .pick(point, viewport, |index| {
+                        output.bindings.contains_key(&index)
+                    })
+                    .unwrap();
+                assert_eq!(hit.item, index);
+                assert!(
+                    matches!(&output.bindings[&hit.item], Target::Place(id, center) if id == "ulm" && *center == place)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn timeline_labels_bind_events() {
+        let settings = config::load(config::Kind::Dark).unwrap();
+        let data = Dataset::parse(include_bytes!("../data/einstein.json")).unwrap();
+        let geography = geography();
+        for offset in [0.0, f32::MAX] {
+            let mut output = build_scene(
+                &mut sculptor::MeshCache::new(),
+                &composer::build(&data, None).unwrap(),
+                &SceneConfig {
+                    settings: &settings,
+                    geography: &geography,
+                    font: FontId(0),
+                    viewport: Vec2::new(320.0, 500.0),
+                    timeline_offset: offset,
+                },
+            )
+            .unwrap();
+            let mut labels = Vec::new();
+            for (index, item) in output.scene.items.iter_mut().enumerate() {
+                let Item::Text(text) = item else {
+                    continue;
+                };
+                if text.transform.space != Space::Hud
+                    || text.transform.rotation == glam::Quat::IDENTITY
+                {
+                    continue;
+                }
+
+                let Some(Target::Entry(id)) = output.bindings.get(&index) else {
+                    panic!("timeline label must select its event");
+                };
+                let event = data.events.iter().find(|event| &event.id == id).unwrap();
+                assert!(text.spec.content.starts_with(&event.date.label));
+                assert_eq!(text.background, Some([0.0; 4]));
+                text.layout = Some(crate::text::TextLayout {
+                    glyphs: Vec::new().into(),
+                    bounds: [80.0, 16.0],
+                });
+                labels.push((
+                    index,
+                    text.transform
+                        .matrix()
+                        .transform_point3(glam::Vec3::new(40.0, -8.0, 0.0)),
+                ));
+            }
+            assert!(!labels.is_empty());
+
+            output.scene.camera.orbit(Vec2::new(0.2, 0.1));
+            output.scene.camera.pan(Vec2::new(0.1, -0.2));
+            output.scene.camera.zoom(-250.0);
+            for (index, point) in labels {
+                let ndc = Vec2::new(point.x / 320.0 * 2.0 - 1.0, point.y / 500.0 * 2.0 + 1.0);
+                assert_eq!(
+                    output
+                        .scene
+                        .pick(ndc, Vec2::new(320.0, 500.0), |_| true)
+                        .unwrap()
+                        .item,
+                    index
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn selection_highlights_both_views() {
+        let settings = config::load(config::Kind::Dark).unwrap();
+        let data = Dataset::parse(include_bytes!("../data/einstein.json")).unwrap();
+        let geography = geography();
+        let viewport = Vec2::new(800.0, 500.0);
+        for selected in [None, Some("einstein-miracle-year"), Some("einstein-nobel")] {
+            let mut output = build_scene(
+                &mut sculptor::MeshCache::new(),
+                &composer::build(&data, selected).unwrap(),
+                &SceneConfig {
+                    settings: &settings,
+                    geography: &geography,
+                    font: FontId(0),
+                    viewport,
+                    timeline_offset: 0.0,
+                },
+            )
+            .unwrap();
+            // Fixed HUD text is limited to the title and selected-event details.
+            assert_eq!(
+                output
+                    .scene
+                    .items
+                    .iter()
+                    .filter(|item| matches!(item,
+                        Item::Text(text) if text.transform.space == Space::Hud
+                            && text.transform.rotation == glam::Quat::IDENTITY
+                    ))
+                    .count(),
+                1 + usize::from(selected.is_some())
+            );
+            assert_eq!(
+                output
+                    .bindings
+                    .iter()
+                    .filter(|(index, target)| {
+                        matches!(target, Target::Entry(_))
+                            && matches!(&output.scene.items[**index], Item::Text(_))
+                    })
+                    .count(),
+                data.events.len()
+            );
+            let mut hud_count = 0;
+            let mut world_count = 0;
+            let mut selected_dots = Vec::new();
+            for (index, target) in &output.bindings {
+                let Target::Entry(id) = target else {
+                    continue;
+                };
+                let (space, position, radius, color) = match &output.scene.items[*index] {
+                    Item::Dot(dot) => (
+                        dot.transform.space,
+                        dot.transform.translation,
+                        dot.radius,
+                        dot.color,
+                    ),
+                    Item::Sphere(sphere) => {
+                        (Space::World, sphere.center, sphere.radius, sphere.color)
+                    }
+                    _ => continue,
+                };
+                let event = data.events.iter().find(|event| &event.id == id).unwrap();
+                if space == Space::World {
+                    world_count += 1;
+                    assert!(event.place.is_some());
+                    assert_eq!(
+                        radius,
+                        if selected == Some(id.as_str()) {
+                            6.0
+                        } else {
+                            4.0
+                        }
+                    );
+                } else {
+                    hud_count += 1;
+                    assert_eq!(position.y, -472.0);
+                    assert_eq!(
+                        radius,
+                        if selected == Some(id.as_str()) {
+                            6.0
+                        } else {
+                            4.0
+                        }
+                    );
+                    let ndc = Vec2::new(
+                        position.x / viewport.x * 2.0 - 1.0,
+                        position.y / viewport.y * 2.0 + 1.0,
+                    );
+                    let hit = output.scene.pick(ndc, viewport, |_| true).unwrap();
+                    assert!(
+                        matches!(&output.bindings[&hit.item], Target::Entry(hit_id) if hit_id == id)
+                    );
+                }
+                if selected == Some(id.as_str()) {
+                    selected_dots.push(color);
+                }
+            }
+            assert_eq!(hud_count, data.events.len());
+            assert_eq!(
+                world_count,
+                data.events
+                    .iter()
+                    .filter(|event| event.place.is_some())
+                    .count()
+            );
+            if let Some(id) = selected {
+                let event = data.events.iter().find(|event| event.id == id).unwrap();
+                assert_eq!(
+                    selected_dots.len(),
+                    if event.place.is_some() { 2 } else { 1 }
+                );
+                assert!(selected_dots.iter().all(|color| *color == selected_dots[0]));
+                let label = output
+                    .bindings
+                    .iter()
+                    .find_map(
+                        |(index, target)| match (target, &output.scene.items[*index]) {
+                            (Target::Entry(event_id), Item::Text(text)) if event_id == id => {
+                                Some(text)
+                            }
+                            _ => None,
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(label.color, selected_dots[0]);
+            }
+            let panes: Vec<_> = output
+                .scene
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    Item::Text(text) if text.background.is_some_and(|color| color[3] > 0.0) => {
+                        Some(text)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(panes.len(), usize::from(selected.is_some()));
+            if let Some(id) = selected {
+                let event = data.events.iter().find(|event| event.id == id).unwrap();
+                let pane = panes[0];
+                assert_eq!(pane.transform.space, Space::Hud);
+                assert_eq!(pane.color[3], 1.0);
+                assert_eq!(pane.background.unwrap()[3], 1.0);
+                assert_eq!(
+                    pane.spec.content,
+                    format!(
+                        "{} · {}{}",
+                        event.date.label,
+                        event.title,
+                        if event.place.is_none() {
+                            " · place unknown"
+                        } else {
+                            ""
+                        }
+                    )
+                );
+            }
+            assert_eq!(
+                output
+                    .scene
+                    .items
+                    .iter()
+                    .filter(|item| matches!(item,
+                Item::Text(text) if text.transform.space == Space::Overlay))
+                    .count(),
+                9
+            );
+
+            // HUD dots stay selectable after all camera operations.
+            output.scene.camera.orbit(Vec2::new(0.2, 0.1));
+            output.scene.camera.pan(Vec2::new(0.1, -0.2));
+            output.scene.camera.zoom(-250.0);
+            output.scene.camera.focus(glam::Vec3::new(3.0, 2.0, 1.0));
+            for (index, target) in &output.bindings {
+                let Target::Entry(id) = target else {
+                    continue;
+                };
+                let Item::Dot(dot) = &output.scene.items[*index] else {
+                    continue;
+                };
+                if dot.transform.space != Space::Hud {
+                    continue;
+                }
+                let ndc = Vec2::new(
+                    dot.transform.translation.x / viewport.x * 2.0 - 1.0,
+                    dot.transform.translation.y / viewport.y * 2.0 + 1.0,
+                );
+                let hit = output.scene.pick(ndc, viewport, |_| true).unwrap();
+                assert!(
+                    matches!(&output.bindings[&hit.item], Target::Entry(hit_id) if hit_id == id)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scrolling_keeps_hud_text_fixed() {
+        let settings = config::load(config::Kind::Dark).unwrap();
+        let data = Dataset::parse(include_bytes!("../data/einstein.json")).unwrap();
+        let geography = geography();
+        for viewport in [Vec2::new(320.0, 500.0), Vec2::new(600.0, 800.0)] {
+            let composition = composer::build(&data, Some("einstein-miracle-year")).unwrap();
+            let mut config = SceneConfig {
+                settings: &settings,
+                geography: &geography,
+                font: FontId(0),
+                viewport,
+                timeline_offset: 0.0,
+            };
+            let first =
+                build_scene(&mut sculptor::MeshCache::new(), &composition, &config).unwrap();
+            config.timeline_offset = f32::MAX;
+            let last = build_scene(&mut sculptor::MeshCache::new(), &composition, &config).unwrap();
+            assert_eq!(last.timeline.offset, last.timeline.max_offset);
+            let text: Vec<_> = first
+                .scene
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    Item::Text(text)
+                        if text.transform.space == Space::Overlay
+                            || text.transform.rotation == glam::Quat::IDENTITY =>
+                    {
+                        Some(text)
+                    }
+                    _ => None,
+                })
+                .collect();
+            let scrolled: Vec<_> = last
+                .scene
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    Item::Text(text)
+                        if text.transform.space == Space::Overlay
+                            || text.transform.rotation == glam::Quat::IDENTITY =>
+                    {
+                        Some(text)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(text.len(), scrolled.len());
+            for (a, b) in text.iter().zip(scrolled) {
+                assert_eq!(a.spec.content, b.spec.content);
+                assert_eq!(a.transform.matrix(), b.transform.matrix());
+            }
+            let first_dot = first
+                .scene
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    Item::Dot(dot) if dot.transform.space == Space::Hud => Some(dot),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(first_dot.transform.translation.y, -viewport.y + 28.0);
+            let last_dot = last
+                .scene
+                .items
+                .iter()
+                .rev()
+                .find_map(|item| match item {
+                    Item::Dot(dot) if dot.transform.space == Space::Hud => Some(dot),
+                    _ => None,
+                })
+                .unwrap();
+            assert!((last_dot.transform.translation.x - (viewport.x - 184.0)).abs() < 0.001);
+
+            // Scrolling exposes every event, including those without a location.
+            let mut seen = std::collections::BTreeSet::new();
+            for step in 0..=first.timeline.max_offset.ceil() as usize {
+                config.timeline_offset = step as f32;
+                let output =
+                    build_scene(&mut sculptor::MeshCache::new(), &composition, &config).unwrap();
+                for (index, target) in &output.bindings {
+                    if let (Target::Entry(id), Item::Dot(dot)) =
+                        (target, &output.scene.items[*index])
+                        && dot.transform.space == Space::Hud
+                    {
+                        seen.insert(id.clone());
+                    }
+                }
+            }
+            assert_eq!(seen.len(), data.events.len());
+            let empty = Vec2::new(0.0, 1.0 - (viewport.y - 8.0) / viewport.y * 2.0);
+            let hit = first.scene.pick(empty, viewport, |_| true).unwrap();
+            assert!(!first.bindings.contains_key(&hit.item));
+            assert!(matches!(&first.scene.items[hit.item], Item::Plane(plane)
+                if plane.transform.space == Space::Hud));
+        }
+    }
+
+    fn geography() -> Vec<geography::TileData> {
+        vec![geography::fixture(
+            &[
+                [
+                    [-180.0, -90.0, 100.0],
+                    [180.0, -90.0, 1500.0],
+                    [180.0, 90.0, 100.0],
+                ],
+                [
+                    [-180.0, -90.0, 100.0],
+                    [180.0, 90.0, 100.0],
+                    [-180.0, 90.0, 100.0],
+                ],
+            ],
+            &[],
+        )]
+    }
+}

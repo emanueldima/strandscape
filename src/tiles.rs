@@ -37,7 +37,7 @@ pub(crate) struct TileInfo {
 
 #[derive(Debug)]
 pub(crate) struct TileData {
-    pub(crate) terrain: Terrain,
+    pub(crate) terrain: Rc<Terrain>,
     pub(crate) layers: Vec<Layer>,
 }
 
@@ -52,7 +52,7 @@ pub(crate) struct Feature<V = [f64; 3]> {
     pub(crate) class: Option<String>,
     pub(crate) subclass: Option<String>,
     pub(crate) geometry: Geometry<V>,
-    pub(crate) fill: Option<Mesh>,
+    pub(crate) fill: Option<Rc<Mesh>>,
 }
 
 #[derive(Debug)]
@@ -90,6 +90,8 @@ pub(crate) enum TileError {
     InvalidElevation,
     #[error("Elevation unavailable at a geometry vertex")]
     MissingElevation,
+    #[error("Invalid tile message")]
+    InvalidMessage,
 }
 
 impl TileSource {
@@ -308,12 +310,20 @@ fn prepare(info: TileInfo, decoded: Vec<vector::DecodedLayer>) -> Result<Prepare
                         output.push(point);
                     }
                 }
-                for &point in &output {
-                    required.extend(
-                        elevation::footprint(point, info.zoom)?
-                            .pixels
-                            .map(|(tile, _)| tile),
-                    );
+                for point in &output {
+                    // Request the four pixel centers Frame::lift samples around each point.
+                    // A center's footprint also reads its zero-weight neighbor, e.g. 767.5 reads 768.
+                    // Buffered polar geometry uses the edge samples, just as Frame::lift does.
+                    let cell = point.map(|value| (value - 0.5).floor() + 0.5);
+                    for offset in [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]] {
+                        let y = (cell[1] + offset[1])
+                            .clamp(0.0, count as f64 * elevation::TILE_SIZE as f64);
+                        required.extend(
+                            elevation::footprint([cell[0] + offset[0], y], info.zoom)?
+                                .pixels
+                                .map(|(tile, _)| tile),
+                        );
+                    }
                 }
                 Ok(output)
             })?;

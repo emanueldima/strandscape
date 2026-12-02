@@ -11,7 +11,7 @@ crate-type = ["cdylib", "rlib"]
 bytemuck = { version = "1.25", features = ["derive"] }
 cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash", "shape-run-cache", "wasm-web"] }
 earcutr = "0.5"
-glam = "0.30"
+glam = { version = "0.30", features = ["bytemuck"] }
 geo-types = "0.7"
 i_overlay = { version = "9", default-features = false }
 mvt-reader = "2.5"
@@ -26,7 +26,7 @@ js-sys = "=0.3.103"
 raw-window-handle = "0.6"
 wasm-bindgen = "=0.2.126"
 wasm-bindgen-futures = "=0.4.76"
-web-sys = { version = "=0.3.103", features = ["Document", "Element", "HtmlCanvasElement", "Response", "Window"] }
+web-sys = { version = "=0.3.103", features = ["Document", "Element", "HtmlCanvasElement", "MessageEvent", "Response", "Window", "Worker"] }
 
 [dev-dependencies]
 naga = { version = "29.0.3", features = ["wgsl-in"] }

@@ -21,6 +21,64 @@ fn empty_tiles_require_a_halo() {
 }
 
 #[test]
+fn buffered_vertex_at_grid_edge() {
+    let info = TileInfo {
+        zoom: 2,
+        x: 1,
+        y: 1,
+    };
+    // This buffered vertex lies between the last two pixel centers of the eastern neighbor.
+    let bytes = vector_fixture("place", &[vec![[2045, 40]]], Topology::Points, 1024);
+    let Prepared { layers, required } = prepare(info, vector::decode(bytes).unwrap()).unwrap();
+    let grid = Rc::new(Grid::decode(&png_fixture(|_, _| 123.0)).unwrap());
+    let grids = required.into_iter().map(|id| (id, grid.clone())).collect();
+    let tile = build_tile(info, layers, &grids).unwrap();
+    let Geometry::Points(points) = &tile.layers[0].features[0].geometry else {
+        panic!("expected point")
+    };
+    assert_eq!(points[0][2], 123.0);
+}
+
+#[test]
+fn meshes_round_trip_as_bytes() {
+    let info = TileInfo {
+        zoom: 2,
+        x: 1,
+        y: 1,
+    };
+    let paths = [vec![[16, 16], [22, 16], [22, 22], [16, 22]]];
+    let bytes = vector_fixture("water", &paths, Topology::Ring, 256);
+    let Prepared { layers, required } = prepare(info, vector::decode(bytes).unwrap()).unwrap();
+    let grid = Rc::new(Grid::decode(&png_fixture(|x, y| f64::from(x * 3 + y))).unwrap());
+    let grids = required.into_iter().map(|id| (id, grid.clone())).collect();
+    let tile = build_tile(info, layers, &grids).unwrap();
+    let fill = tile.layers[0].features[0].fill.as_ref().unwrap();
+
+    // Terrain followed by one fill, as a worker message carries them.
+    let mut bytes = Vec::new();
+    tile.terrain.encode(&mut bytes);
+    let terrain_length = bytes.len();
+    fill.encode(&mut bytes);
+    let mut input = bytes.as_slice();
+    let terrain = Terrain::decode(&mut input).unwrap();
+    let mesh = Mesh::decode(&mut input).unwrap();
+    assert!(input.is_empty());
+
+    assert_eq!(terrain.mesh.vertices, tile.terrain.mesh.vertices);
+    assert_eq!(terrain.mesh.indices, tile.terrain.mesh.indices);
+    assert_eq!(mesh.vertices, fill.vertices);
+    assert_eq!(mesh.indices, fill.indices);
+    for point in [[0.0, 0.0], [45.0, -30.0], [89.9, -66.5], [200.0, 0.0]] {
+        assert_eq!(terrain.height(point), tile.terrain.height(point));
+    }
+
+    // Truncated messages fail instead of panicking.
+    for length in [0, 3, terrain_length / 2, terrain_length - 1] {
+        assert!(Terrain::decode(&mut &bytes[..length]).is_err());
+    }
+}
+
+#[test]
 fn points_follow_terrain_faces() {
     let info = TileInfo {
         zoom: 2,
@@ -372,19 +430,7 @@ fn fetches_live_tile() {
         x: 8802,
         y: 5373,
     };
-    let tile = run(source.fetch_with(info, async |url: &str| {
-        let output = std::process::Command::new("curl")
-            .args(["-fsSL", "--max-time", "30", url])
-            .output()
-            .map_err(|error| TileError::Fetch(error.to_string()))?;
-        if !output.status.success() {
-            return Err(TileError::Fetch(
-                String::from_utf8_lossy(&output.stderr).into_owned(),
-            ));
-        }
-        Ok(output.stdout)
-    }))
-    .unwrap();
+    let tile = run(source.fetch_with(info, fetch_live)).unwrap();
     assert!(tile.layers.iter().any(|layer| layer.name == "building"));
     assert!(tile.layers.iter().any(|layer| layer.name == "water"));
     println!(
@@ -397,6 +443,43 @@ fn fetches_live_tile() {
     );
     let again = run(source.fetch_with(info, async |_| panic!("cache hit must not fetch"))).unwrap();
     assert!(Rc::ptr_eq(&tile, &again));
+}
+
+#[test]
+#[ignore = "fetches the browser preview's world tile over HTTP"]
+fn fetches_world_preview() {
+    let mut source = TileSource::new(Config::default()).unwrap();
+    let tile = run(source.fetch_with(
+        TileInfo {
+            zoom: 0,
+            x: 0,
+            y: 0,
+        },
+        fetch_live,
+    ))
+    .unwrap();
+    assert!(tile.terrain.height([7.45, 46.95]).is_some());
+    assert!(
+        tile.layers
+            .iter()
+            .filter(|l| l.name == "water")
+            .flat_map(|l| &l.features)
+            .filter_map(|f| f.fill.as_ref())
+            .any(|mesh| !mesh.indices.is_empty())
+    );
+}
+
+async fn fetch_live(url: &str) -> Result<Vec<u8>, TileError> {
+    let output = std::process::Command::new("curl")
+        .args(["-fsSL", "--max-time", "30", url])
+        .output()
+        .map_err(|error| TileError::Fetch(error.to_string()))?;
+    if !output.status.success() {
+        return Err(TileError::Fetch(
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ));
+    }
+    Ok(output.stdout)
 }
 
 #[test]

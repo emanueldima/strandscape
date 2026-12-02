@@ -3,7 +3,8 @@ use {
         DrawList, Layer, PlaneVertex, RenderConfig, RenderError, Viewport, sphere::SphereRenderer,
         text::TextRenderer, tube::TubeRenderer,
     },
-    std::ops::Range,
+    crate::scene::{Mesh, MeshVertex},
+    std::{ops::Range, rc::Rc},
     wgpu::util::DeviceExt,
 };
 
@@ -15,6 +16,10 @@ pub(super) struct Gpu {
     color_format: wgpu::TextureFormat,
     viewport: Viewport,
     depth: wgpu::TextureView,
+    meshes: Vec<(Rc<Mesh>, wgpu::Buffer)>,
+    mesh_pipeline: wgpu::RenderPipeline,
+    mesh_camera: wgpu::Buffer,
+    mesh_group: wgpu::BindGroup,
     plane_pipeline: wgpu::RenderPipeline,
     overlay_pipeline: wgpu::RenderPipeline,
     spheres: SphereRenderer,
@@ -68,19 +73,30 @@ impl Gpu {
             label: Some("Plane"),
             source: wgpu::ShaderSource::Wgsl(include_str!("plane.wgsl").into()),
         });
-        let [plane_pipeline, overlay_pipeline] = [Layer::World, Layer::Overlay].map(|space| {
+        let plane = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<PlaneVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x2],
+        };
+        let mesh = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<MeshVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4],
+        };
+        let [mesh_pipeline, plane_pipeline, overlay_pipeline] = [
+            (Layer::World, "vs_mesh", mesh),
+            (Layer::World, "vs_main", plane.clone()),
+            (Layer::Overlay, "vs_main", plane),
+        ]
+        .map(|(space, entry, layout)| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("Plane"),
                 layout: None,
                 vertex: wgpu::VertexState {
                     module: &shader,
-                    entry_point: Some("vs_main"),
+                    entry_point: Some(entry),
                     compilation_options: Default::default(),
-                    buffers: &[wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<PlaneVertex>() as u64,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x2],
-                    }],
+                    buffers: &[layout],
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
@@ -110,6 +126,20 @@ impl Gpu {
                 cache: None,
             })
         });
+        let mesh_camera = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Mesh camera"),
+            size: std::mem::size_of::<[[f32; 4]; 4]>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mesh_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Mesh camera"),
+            layout: &mesh_pipeline.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: mesh_camera.as_entire_binding(),
+            }],
+        });
         let text = TextRenderer::new(&device, &queue, color_format, DEPTH_FORMAT);
         let spheres = SphereRenderer::new(&device, color_format, DEPTH_FORMAT);
         let tubes = TubeRenderer::new(&device, color_format, DEPTH_FORMAT);
@@ -122,6 +152,10 @@ impl Gpu {
             color_format,
             viewport,
             depth,
+            mesh_pipeline,
+            mesh_camera,
+            mesh_group,
+            meshes: Vec::new(),
             plane_pipeline,
             overlay_pipeline,
             spheres,
@@ -150,6 +184,11 @@ impl Gpu {
             }
             error => return Err(RenderError::Surface(format!("{error:?}"))),
         };
+        self.queue.write_buffer(
+            &self.mesh_camera,
+            0,
+            bytemuck::bytes_of(&list.world_view.clip_from_world),
+        );
         self.text.prepare(&self.device, &self.queue, &list.text)?;
         self.spheres
             .prepare(&self.device, &self.queue, &list.spheres, &list.world_view);
@@ -196,10 +235,24 @@ impl Gpu {
                 }),
                 ..Default::default()
             });
+            // Interleave cached meshes with the smaller world primitives in scene order.
+            let mut start = 0;
+            for &(offset, index) in &list.mesh_offsets {
+                let (mesh, buffer) = &self.meshes[index];
+                let count = (mesh.triangles.len() * 3) as u32;
+                self.draw_planes(&mut pass, &plane_vertices, start..offset, Layer::World);
+                if count > 0 {
+                    pass.set_pipeline(&self.mesh_pipeline);
+                    pass.set_bind_group(0, &self.mesh_group, &[]);
+                    pass.set_vertex_buffer(0, buffer.slice(..));
+                    pass.draw(0..count, 0..1);
+                }
+                start = offset;
+            }
             self.draw_planes(
                 &mut pass,
                 &plane_vertices,
-                ranges[Layer::World as usize].clone(),
+                start..ranges[Layer::World as usize].end,
                 Layer::World,
             );
             self.spheres.draw(&mut pass);
@@ -226,6 +279,30 @@ impl Gpu {
         self.queue.submit([encoder.finish()]);
         frame.present();
         Ok(())
+    }
+
+    pub(super) fn prepare_mesh(&mut self, mesh: &Rc<Mesh>) -> usize {
+        if let Some(index) = self
+            .meshes
+            .iter()
+            .position(|(cached, _)| Rc::ptr_eq(mesh, cached))
+        {
+            return index;
+        }
+        let buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Static mesh vertices"),
+                contents: bytemuck::cast_slice(&mesh.triangles),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+        let index = self.meshes.len();
+        self.meshes.push((mesh.clone(), buffer));
+        index
+    }
+
+    pub(super) fn clear_meshes(&mut self) {
+        self.meshes.clear();
     }
 
     pub(super) fn resize(&mut self, viewport: Viewport) {

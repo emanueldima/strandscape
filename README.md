@@ -23,14 +23,14 @@ Information from multiple sources can be explored together, with its origins pre
 
 | Module | Responsibility |
 | --- | --- |
-| `app` | Own application state, configuration, input actions, and scene rebuilds. |
+| `app` | Own application state and input; coordinate event composition, map preparation, and scene rebuilds. |
 | `config` | Load shared layout settings and named dark/light themes from bundled JSON. |
 | `config::theme` | Validate theme types, colors, and opacity; convert sRGB hex to linear RGB. |
 | `events` | Parse and validate event data. |
-| `geography` | Parse geographic layers, triangulate polygons, and clip fills and lines to bounds. |
-| `geography::terrain` | Read elevation grids, build relief, and drape geographic layers. |
-| `composer` | Infer map context and compose event strands. |
-| `sculptor` | Translate compositions into scene primitives. |
+| `geography` | Expose each tile’s terrain and water meshes for scene construction; pack tiles as bytes and load them through the tile worker. |
+| `tiles` | Fetch vector and elevation tiles and build draped meshes. |
+| `composer` | Compose ordered events, distinct places, and selection emphasis independently of geography and rendering. |
+| `sculptor` | Combine event compositions and prepared map data into scene primitives. |
 | `scene` | World/HUD primitives and hit testing. |
 | `camera` | Projection, orbit, focus, and zoom. |
 | `text` | Shape text and rasterize glyphs. |
@@ -38,8 +38,9 @@ Information from multiple sources can be explored together, with its origins pre
 | `render::gpu` | Manage wgpu resources and frame submission. |
 | `render::sphere` | Build billboard quads and render shaded sphere surfaces with depth. |
 | `render::text` | Maintain the glyph atlas and draw text. |
-| `web` | Adapt browser values to the application through a thin Wasm bridge. |
-| `web/app.js` | Download fonts, forward browser theme preference and input, and schedule redraws. |
+| `web` | Adapt browser values to the application through a thin Wasm bridge; export the worker-side `TileWorker`. |
+| `web/app.js` | Download fonts, start the tile worker, forward browser theme preference and input, and schedule redraws. |
+| `web/tile-worker.js` | Fetch, decode, and mesh tiles off the main thread, replying with transferred bytes. |
 
 The example embeds `data/einstein.json`. Scene construction and rendering are separate calls:
 
@@ -48,11 +49,12 @@ web/app.js
 ├── WebApp::create(...) → app::App::create(...)
 │   ├── config::load(browser preference) → layout + named theme
 │   ├── events::Dataset::parse(json) → Dataset
-│   ├── geography::Dataset::parse(sources) → geography
-│   └── composer::build(dataset, config) → scene + selection bindings
-│       ├── geography::build(geography, bounds) → clipped fills and line segments
-│       └── sculptor::build(composition, config)
-│           └── scene::Scene::new(config)
+│   ├── composer::build(dataset, selected) → event composition
+│   ├── geography::TileLoader::load(address) × 4 → four TileData values
+│   │   └── worker: TileWorker::load → geography::fetch_tile → tiles::TileSource::fetch_tile
+│   │       └── geography::encode → transferred bytes → geography::decode
+│   └── sculptor::build(composition, tiles, config) → scene + selection bindings
+│       └── scene::Scene::new(config)
 └── WebApp::draw() → app::App::draw()
     └── render::Renderer::draw(scene)
         ├── camera::Camera::clip_from_world(...)
@@ -63,55 +65,24 @@ web/app.js
             └── wgpu → canvas
 ```
 
+`composer::Composition` owns the title, chronological strand, and distinct places.
+App retains each zoom-one tile separately. Sculptor projects the tiles into the
+same world frame and samples their terrain meshes at place coordinates to position
+markers and stem feet. Event heights continue to encode time independently.
+A missing required ground height returns a build error. Composer has no geography,
+layout, font, viewport, or scene dependency.
+
 The current experiment uses one map with a chronological polyline above it.
-Its physical baseline uses bundled present-day land, lakes, and major rivers from
-[Natural Earth 1:110m](https://www.naturalearthdata.com/downloads/110m-physical-vectors/),
-[release v5.1.2](https://github.com/nvkelso/natural-earth-vector/tree/v5.1.2/geojson).
-The data is [public domain](https://www.naturalearthdata.com/about/terms-of-use/)
-and stored unchanged in `data/land.geojson`,
-`data/lakes.geojson`, and `data/rivers.geojson` (upstream
-`ne_110m_land`, `ne_110m_lakes`, and `ne_110m_rivers_lake_centerlines`).
-Green lowlands, yellow foothills, brown highlands, gray-white peaks, and ocean-colored lakes use triangle meshes; thin
-blue rivers have round joins. `earcutr` triangulates polygon interiors and holes
-once at load time; geography intersects these with an elevation grid before sculptor
-projects them. Land has real, compressed 3D relief with subtle northwest lighting.
+Each active tile supplies terrain and water polygons. Terrain has compressed 3D relief with subtle northwest lighting.
 Per-vertex colors blend through green, muted yellow, brown, and gray-white, with evenly spaced stops from 500–4,000 m, interpolated by the shader.
-Lakes, rivers, place markers, and stem feet follow the same surface;
+Water polygons, place markers, and stem feet follow the same surface;
 event heights continue to encode time independently of terrain.
 Place markers are 50%-opacity discs with names close to their right. Their world-positioned
 overlay layer draws above terrain/events and below the HUD, so relief cannot hide them.
 Disc diameters (8 CSS pixels), label font sizes (12 CSS pixels), and gaps (2 CSS pixels)
 stay constant through zoom. Places share world anchors with pixel offsets; their rotated
 pixel axes retain map alignment and tilt foreshortening. Picking uses the same projection.
-Rivers keep a constant 1 CSS-pixel thickness through zoom and rotation.
-The renderer expands their projected endpoints into round strokes using the existing
-triangle pipeline and depth testing.
-Terrain is always visible, without a toggle.
-Geography caches the last bounds across scene rebuilds.
-The temporary world preview spans all longitudes and latitudes. It takes every sixth
-elevation row and column at load time, producing a 361 × 181 grid at 1° spacing.
-All terrain and draped layers use this grid; the source file is unchanged.
-
-`data/terrain.bin` derives from GMT's
-[10-arc-minute, gridline-registered Earth Relief grid](https://oceania.generic-mapping-tools.org/server/earth/earth_relief/earth_relief_10m_g.grd),
-based on [SRTM15+ v2.7](https://topex.ucsd.edu/pub/srtm15_plus/README_V2.7.txt)
-([Tozer et al., 2019](https://doi.org/10.1029/2019EA000658)).
-GMT applies a [52.4 km Gaussian filter](https://www.generic-mapping-tools.org/remote-datasets/earth-relief.html);
-this is broad geographic context, not detailed local topography or exact summit heights.
-Samples below sea level are clamped to zero when building the surface.
-The 2161 × 1081 grid is stored south-to-north as little-endian signed 16-bit whole
-meters. Its 40-byte header contains `STRDEM01`, two `u32` dimensions, then `f64`
-west longitude, south latitude, and degree spacing. To reproduce it, install Python
-`netCDF4` and `numpy`, download the source grid, and run:
-
-```sh
-python3 tools/prepare-terrain.py earth_relief_10m_g.grd data/terrain.bin
-```
-
-Source SHA-256: `4b64b4dd46d26d07c8542a46edec205c08a7b248ac8ab53610407ae4ebf2af57`.
-
-No modern political borders or background settlements are included. These layers
-are a baseline, not a reconstruction of historical geography.
+The app retains the map across scene rebuilds.
 The initial view looks straight down, with north at the top, and temporarily fits
 the whole world above the HUD timeline.
 Longitude and latitude determine horizontal position; elapsed time determines
@@ -143,13 +114,9 @@ the same directory, without `.json`. The supplied themes are `config/dark.json`
 and `config/light.json`; each declares its `kind`, palette, and opacity.
 Colors use sRGB `#RRGGBB` or `#RRGGBBAA` notation.
 `layout.map.terrain` sets `elevation_scale` (world units per meter) and `shading` (0–1).
-`sample_step` selects every Nth row and column; it must divide both grid spans.
-It is temporarily 6 for the world preview; 1 restores the source resolution.
-The initial scale is 0.02 world units per kilometer; the bundled relief remains
-below the earliest events. Theme `colors.land`, `colors.foothill`, `colors.highland`, and `colors.peak`
+The elevation scale defaults to 0.02 world units per kilometer. Theme `colors.land`, `colors.foothill`, `colors.highland`, and `colors.peak`
 set the elevation palette.
-`layout.map.river_width` sets stroke thickness in CSS pixels; theme `opacity.places`
-sets disc opacity. `layout.map.marker_size` and `layout.text.label_gap` set the disc diameter
+Theme `opacity.places` sets disc opacity. `layout.map.marker_size` and `layout.text.label_gap` set the disc diameter
 and name gap in CSS pixels; `layout.text.size × layout.text.scale` sets place-label font size.
 `layout.events.radius` sets event-dot radius in CSS pixels; `layout.line_width` sets
 the thickness of both connecting tubes and vertical stems in CSS pixels.
@@ -190,7 +157,7 @@ the 256 × 256 pixel-centered elevation samples; a neighboring sample halo suppl
 border faces, which are clipped to the tile bounds. Heights remain in meters,
 including negative values. A full-resolution tile contains roughly 133,000 faces.
 
-Polygon features additionally expose `Feature.fill: Option<Mesh>`. Fills cover
+Polygon features additionally expose `Feature.fill: Option<Rc<Mesh>>`. Fills cover
 polygon interiors, preserve holes and disconnected pieces, and are clipped to the
 owning tile. Each fill triangle lies on a terrain face. Buffered polygon rings
 remain available in `Feature.geometry`; points and lines have no fill mesh.
@@ -217,8 +184,12 @@ return `Rc<TileData>` so cache hits share geometry. Caches retain recently used
 entries and evict the least recent; returned data remains valid after eviction.
 HTTP uses the browser cache as well. Fetch/decode failures are not cached, and a
 request retains all required grids while building, even with a smaller cache.
-The current application still uses bundled geography; this module is ready for
-separate integration. Decoding/enrichment and fixture tests run natively.
+The app fetches all four zoom-one tiles at startup. They meet at Greenwich and the
+equator and extend to about 85° north and south. At twice the initial zoom, the app fetches the four zoom-two
+children of each visible parent, one tile at a time. The current view stays in use until the
+entire replacement set has render meshes and GPU buffers. Terrain, water, and
+marker heights switch together. Returning to a prepared level reuses its meshes
+and buffers. Changing theme invalidates the colored meshes and their buffers.
 
 The separate, pure `tile_selection` module selects camera-visible XYZ addresses
 at a caller-supplied zoom without fetching or rendering:
@@ -235,8 +206,9 @@ let requested = tile_selection::select_tiles(
 degrees at world zero, `units_per_degree` scales north/south distances, and
 `elevation_units_per_meter` scales heights. X points east, Y up, and Z south.
 Longitude distances also use the origin latitude's cosine, clamped to 0.01 to
-match `sculptor`. Supply the same mapping used to build scene geometry; the
-current application does not yet retain or pass this frame to the selector.
+match `sculptor`. Supply the same mapping used to build scene geometry. The map
+uses the scene projection and rendered terrain and water heights. It logs the
+visible active tile IDs to the browser debug console when the selection changes.
 `elevation_range_m` must bound all ground heights, including negative elevations.
 
 Selection traverses coarse tiles and rejects their height envelopes against the
@@ -251,7 +223,7 @@ The selector supports XYZ zooms 0–31; callers must restrict zoom to their sour
 supported range before passing addresses to `TileSource::fetch_tile`. It selects
 the canonical world only, with no repeated worlds across the dateline or coverage
 outside Web Mercator's latitude limits. Automatic detail selection, asynchronous
-loading coordination, and scene integration remain separate work.
+loading coordination, and selection-driven loading remain separate work.
 
 Sources: [OpenFreeMap](https://openfreemap.org/), using the
 [OpenMapTiles schema](https://openmaptiles.org/schema/) and
@@ -268,8 +240,9 @@ cargo test tiles::tests::fetches_live_tile -- --ignored --nocapture
 
 ### Running the application
 
-The top-right FPS counter shows rendered frames per second, sampled every 500 ms.
-It drops to 0 while idle because rendering is requested only when the view changes.
+The top-right counter shows redraws per second from animation-frame timestamps
+and mean CPU time inside `app.draw()`. Each sample spans at least 500 ms. After
+250 ms of inactivity, the next redraw starts a fresh sample.
 
 Install the browser build tools:
 

@@ -1,22 +1,37 @@
 use {
     crate::{
         camera::{Camera, CameraConfig},
+        composer::{Composition, Emphasis, Entry},
         config,
+        geography::TileData,
         scene::{
-            Dot, Item, Mesh, MeshVertex, Plane, Scene, SceneConfig, Space, Sphere, Stroke, Text,
-            Transform, Tube,
+            Dot, Item, Mesh, MeshVertex, Plane, Scene, SceneConfig, Space, Sphere, Text, Transform,
+            Tube,
         },
         text::{FontId, TextSpec},
+        tile_selection::MapFrame,
+        tiles::TileInfo,
     },
     glam::{Quat, Vec2, Vec3},
-    std::collections::HashMap,
+    std::{
+        collections::{BTreeMap, HashMap},
+        rc::Rc,
+    },
     thiserror::Error,
 };
 
 pub(crate) struct Output {
     pub(crate) scene: Scene,
+    pub(crate) map_frame: Option<MapFrame>,
     pub(crate) bindings: HashMap<usize, Target>,
     pub(crate) timeline: Timeline,
+}
+
+pub(crate) type MeshCache = BTreeMap<TileInfo, TileMeshes>;
+
+pub(crate) struct TileMeshes {
+    pub(crate) meshes: Vec<Rc<Mesh>>,
+    height_range: [f32; 2],
 }
 
 pub(crate) struct Timeline {
@@ -30,52 +45,6 @@ pub(crate) enum Target {
     Place(String, Vec3),
 }
 
-pub(crate) struct Composition {
-    pub(crate) title: String,
-    pub(crate) strand: Vec<Entry>,
-    pub(crate) map: Option<Map>,
-}
-
-pub(crate) struct Entry {
-    pub(crate) id: String,
-    pub(crate) label: String,
-    pub(crate) date: String,
-    pub(crate) time: f64,
-    pub(crate) place: Option<Marker>,
-    pub(crate) emphasis: Emphasis,
-}
-
-pub(crate) struct Map {
-    pub(crate) bounds: Bounds,
-    pub(crate) markers: Vec<Marker>,
-    pub(crate) land: Vec<[[f64; 3]; 3]>,
-    pub(crate) lakes: Vec<[[f64; 3]; 3]>,
-    pub(crate) rivers: Vec<[[f64; 3]; 2]>,
-}
-
-pub(crate) struct Bounds {
-    pub(crate) west: f64,
-    pub(crate) east: f64,
-    pub(crate) south: f64,
-    pub(crate) north: f64,
-}
-
-#[derive(Clone)]
-pub(crate) struct Marker {
-    pub(crate) id: String,
-    pub(crate) label: String,
-    pub(crate) latitude: f64,
-    pub(crate) longitude: f64,
-    pub(crate) elevation: f64,
-    pub(crate) emphasis: Emphasis,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) enum Emphasis {
-    Normal,
-    Selected,
-}
-
 pub(crate) struct Config<'a> {
     pub(crate) settings: &'a config::Config,
     pub(crate) font: FontId,
@@ -87,9 +56,16 @@ pub(crate) struct Config<'a> {
 pub(crate) enum BuildError {
     #[error("Invalid scene viewport")]
     InvalidViewport,
+    #[error("Missing ground height for a composition place")]
+    MissingGround,
 }
 
-pub(crate) fn build(composition: &Composition, config: &Config<'_>) -> Result<Output, BuildError> {
+pub(crate) fn build(
+    cache: &mut MeshCache,
+    composition: &Composition,
+    map: Option<&[TileData]>,
+    config: &Config<'_>,
+) -> Result<Output, BuildError> {
     if !config.viewport.is_finite()
         || config.viewport.min_element() <= 0.0
         || !config.timeline_offset.is_finite()
@@ -119,107 +95,26 @@ pub(crate) fn build(composition: &Composition, config: &Config<'_>) -> Result<Ou
         None,
     );
     let floor_rotation = Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
-    let projection = composition.map.as_ref().map(|map| {
-        let mid_lat = (map.bounds.south + map.bounds.north) * 0.5;
-        let cos_lat = mid_lat.to_radians().cos().max(MIN_COS_LAT);
-        let longitude_span = (map.bounds.east - map.bounds.west).max(MIN_GEO_SPAN) * cos_lat;
-        let latitude_span = (map.bounds.north - map.bounds.south).max(MIN_GEO_SPAN);
-        let scale = (layout.map.width / longitude_span).min(layout.map.depth / latitude_span);
-        let projection = Projection {
-            longitude: (map.bounds.west + map.bounds.east) * 0.5,
-            latitude: mid_lat,
-            cos_lat,
-            scale,
-        };
-        let size = Vec2::new(
-            (longitude_span * scale) as f32,
-            (latitude_span * scale) as f32,
-        );
-        plane(
-            &mut items,
-            Vec3::ZERO,
-            size,
-            floor_rotation,
-            colors.water.linear,
-        );
-
-        // Color vertices by elevation; face lighting retains the compressed relief.
+    let mut height_range = [0.0_f32; 2];
+    let projection = if let Some(map) = map {
+        let projection = Projection::world(settings);
         let elevation_scale = layout.map.terrain.elevation_scale;
-        let light = Vec3::new(-1.0, 2.0, -1.0).normalize();
-        for (triangles, color, height) in [
-            (&map.land, colors.land.linear, LAND_OFFSET),
-            (&map.lakes, colors.water.linear, LAKE_OFFSET),
-        ] {
-            if triangles.is_empty() {
-                continue;
-            }
-            let mut faces = Vec::with_capacity(triangles.len());
-            for triangle in triangles {
-                let points = triangle.map(|[longitude, latitude, elevation]| {
-                    projection.project(latitude, longitude)
-                        + Vec3::Y * (elevation as f32 * elevation_scale + height)
-                });
-                let [a, b, c] = points;
-                let mut normal = (b - a).cross(c - a).normalize_or_zero();
-                if normal.y < 0.0 {
-                    normal = -normal;
-                }
-                let factor = if height == LAND_OFFSET {
-                    1.0 + layout.map.terrain.shading
-                        * (normal.dot(light) / light.y - 1.0).clamp(-1.0, 1.0)
-                } else {
-                    1.0
-                };
-                faces.push(std::array::from_fn(|index| {
-                    let tint = if height == LAND_OFFSET {
-                        ((triangle[index][2] as f32 - LAND_TINT_START_M)
-                            / (LAND_TINT_END_M - LAND_TINT_START_M))
-                            .clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    // Interpolate adjacent palette stops without changing the terrain mesh.
-                    let palette = [
-                        color,
-                        colors.foothill.linear,
-                        colors.highland.linear,
-                        colors.peak.linear,
-                    ];
-                    let tint = tint * (palette.len() - 1) as f32;
-                    let stop = (tint as usize).min(palette.len() - 2);
-                    let (low, high, tint) = (palette[stop], palette[stop + 1], tint - stop as f32);
-                    let mut color = std::array::from_fn(|channel| {
-                        low[channel] + (high[channel] - low[channel]) * tint
-                    });
-                    for channel in &mut color[..3] {
-                        *channel = (*channel * factor).clamp(0.0, 1.0);
-                    }
-                    MeshVertex {
-                        position: points[index],
-                        color,
-                    }
-                }));
-            }
-            items.push(Item::Mesh(Mesh { triangles: faces }));
+        for tile in map {
+            let prepared = cache
+                .entry(tile.id)
+                .or_insert_with(|| TileMeshes::build(tile, settings));
+            items.extend(prepared.meshes.iter().cloned().map(Item::Mesh));
+            height_range[0] = height_range[0].min(prepared.height_range[0]);
+            height_range[1] = height_range[1].max(prepared.height_range[1]);
         }
 
-        // All map layers share the event projection so locations stay aligned.
-        for segment in &map.rivers {
-            let points = segment.map(|[longitude, latitude, elevation]| {
-                projection.project(latitude, longitude)
-                    + Vec3::Y * (elevation as f32 * elevation_scale + SURFACE_OFFSET)
-            });
-            // Retain surface positions; rendering supplies constant pixel thickness.
-            items.push(Item::Stroke(Stroke {
-                start: points[0],
-                end: points[1],
-                width_px: layout.map.river_width,
-                color: colors.river.linear,
-            }));
-        }
-        for marker in &map.markers {
+        for marker in &composition.places {
+            let elevation = map
+                .iter()
+                .find_map(|tile| tile.terrain.height([marker.longitude, marker.latitude]))
+                .ok_or(BuildError::MissingGround)?;
             let point = projection.project(marker.latitude, marker.longitude)
-                + Vec3::Y * (marker.elevation as f32 * elevation_scale + SURFACE_OFFSET);
+                + Vec3::Y * (elevation as f32 * elevation_scale + SURFACE_OFFSET);
             let color = if marker.emphasis == Emphasis::Selected {
                 colors.accent.linear
             } else {
@@ -262,8 +157,10 @@ pub(crate) fn build(composition: &Composition, config: &Config<'_>) -> Result<Ou
                 Some([0.0; 4]),
             );
         }
-        projection
-    });
+        Some(projection)
+    } else {
+        None
+    };
 
     let start = composition.strand.first().map_or(0.0, |entry| entry.time);
     let span =
@@ -272,23 +169,21 @@ pub(crate) fn build(composition: &Composition, config: &Config<'_>) -> Result<Ou
     for entry in &composition.strand {
         let height = layout.events.height_base
             + ((entry.time - start) / span) as f32 * layout.events.height_span;
-        let ground = entry
-            .place
-            .as_ref()
-            .zip(projection.as_ref())
-            .map(|(place, projection)| {
-                projection.project(place.latitude, place.longitude)
-                    + Vec3::Y * (place.elevation as f32 * layout.map.terrain.elevation_scale)
-            });
         let color = if entry.emphasis == Emphasis::Selected {
             colors.selected_event.linear
         } else {
             colors.event.linear
         };
-        let Some(ground) = ground else {
+        let (Some(place), Some(projection), Some(map)) = (&entry.place, &projection, map) else {
             // Keep unknown events on the HUD while joining the surrounding located dots.
             continue;
         };
+        let elevation = map
+            .iter()
+            .find_map(|tile| tile.terrain.height([place.longitude, place.latitude]))
+            .ok_or(BuildError::MissingGround)?;
+        let ground = projection.project(place.latitude, place.longitude)
+            + Vec3::Y * (elevation as f32 * layout.map.terrain.elevation_scale);
         // Keep event positions in world units; rendering sizes dots and tubes in pixels.
         let point = Vec3::new(ground.x, height, ground.z);
         tube(&mut items, ground, point, colors.stem.linear, settings);
@@ -315,8 +210,10 @@ pub(crate) fn build(composition: &Composition, config: &Config<'_>) -> Result<Ou
     let positions = timeline_positions(&composition.strand, width, &layout.timeline);
     let max_offset = (positions.last().copied().unwrap_or(0.0) - width).max(0.0);
     let offset = config.timeline_offset.clamp(0.0, max_offset);
-    let baseline = -config.viewport.y + layout.timeline.margin;
-    let top = (config.viewport.y - layout.timeline.height).max(0.0);
+    // Leave clearance above the map credits.
+    const CREDIT_GAP_PX: f32 = 4.0;
+    let baseline = -config.viewport.y + layout.timeline.margin + CREDIT_GAP_PX;
+    let top = (config.viewport.y - layout.timeline.height - CREDIT_GAP_PX).max(0.0);
     // Empty timeline clicks must not select the world beneath the HUD.
     items.push(Item::Plane(Plane {
         transform: Transform {
@@ -456,15 +353,10 @@ pub(crate) fn build(composition: &Composition, config: &Config<'_>) -> Result<Ou
     }
 
     // Fit the map and raised events between the title and timeline, including on wide views.
-    let half_size =
-        composition
-            .map
-            .as_ref()
-            .zip(projection.as_ref())
-            .map_or(Vec2::ONE, |(map, projection)| {
-                let corner = projection.project(map.bounds.south, map.bounds.east);
-                Vec2::new(corner.x, corner.z)
-            });
+    let half_size = projection.as_ref().map_or(Vec2::ONE, |projection| {
+        let corner = projection.project(-90.0, 180.0);
+        Vec2::new(corner.x, corner.z)
+    });
     let fov = layout.field_of_view.to_radians();
     let focal_length = config.viewport.y / (2.0 * (fov * 0.5).tan());
     let map_top = layout.timeline.margin + layout.timeline.line_height;
@@ -491,7 +383,14 @@ pub(crate) fn build(composition: &Composition, config: &Config<'_>) -> Result<Ou
         far: (distance + 1.0).max(200.0),
     });
 
+    let elevation_scale = f64::from(layout.map.terrain.elevation_scale);
     Ok(Output {
+        map_frame: projection.map(|p| MapFrame {
+            origin: [0.0, 0.0],
+            units_per_degree: p.scale,
+            elevation_units_per_meter: elevation_scale,
+            elevation_range_m: height_range.map(|height| f64::from(height) / elevation_scale),
+        }),
         scene: Scene::new(SceneConfig { camera, items }),
         bindings,
         timeline: Timeline {
@@ -502,25 +401,111 @@ pub(crate) fn build(composition: &Composition, config: &Config<'_>) -> Result<Ou
     })
 }
 
+impl TileMeshes {
+    pub(crate) fn build(tile: &TileData, settings: &config::Config) -> Self {
+        let layout = &settings.layout;
+        let colors = &settings.theme.colors;
+        let projection = Projection::world(settings);
+        let elevation_scale = layout.map.terrain.elevation_scale;
+        let light = Vec3::new(-1.0, 2.0, -1.0).normalize();
+        let mut height_range = [0.0_f32; 2];
+        let mut land = Vec::new();
+        let mut water = Vec::new();
+        let meshes = std::iter::once((&tile.terrain.mesh, LAND_OFFSET))
+            .chain(tile.water.iter().map(|mesh| (mesh.as_ref(), LAKE_OFFSET)));
+        for (mesh, height) in meshes {
+            let (faces, color) = if height == LAND_OFFSET {
+                (&mut land, colors.land.linear)
+            } else {
+                (&mut water, colors.water.linear)
+            };
+            faces.reserve(mesh.indices.len());
+            for indices in &mesh.indices {
+                let triangle = indices.map(|i| mesh.vertices[i as usize]);
+                let points = triangle.map(|[longitude, latitude, elevation]| {
+                    projection.project(latitude, longitude)
+                        + Vec3::Y * (elevation as f32 * elevation_scale + height)
+                });
+                // Bound the rendered surface, including the offset of draped water.
+                for point in points {
+                    height_range[0] = height_range[0].min(point.y);
+                    height_range[1] = height_range[1].max(point.y);
+                }
+                let [a, b, c] = points;
+                let mut normal = (b - a).cross(c - a).normalize_or_zero();
+                if normal.y < 0.0 {
+                    normal = -normal;
+                }
+                let factor = if height == LAND_OFFSET {
+                    1.0 + layout.map.terrain.shading
+                        * (normal.dot(light) / light.y - 1.0).clamp(-1.0, 1.0)
+                } else {
+                    1.0
+                };
+                faces.push(std::array::from_fn(|index| {
+                    let tint = if height == LAND_OFFSET {
+                        ((triangle[index][2] as f32 - LAND_TINT_START_M)
+                            / (LAND_TINT_END_M - LAND_TINT_START_M))
+                            .clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    // Interpolate adjacent palette stops without changing the terrain mesh.
+                    let palette = [
+                        color,
+                        colors.foothill.linear,
+                        colors.highland.linear,
+                        colors.peak.linear,
+                    ];
+                    let tint = tint * (palette.len() - 1) as f32;
+                    let stop = (tint as usize).min(palette.len() - 2);
+                    let (low, high, tint) = (palette[stop], palette[stop + 1], tint - stop as f32);
+                    let mut color = std::array::from_fn(|channel| {
+                        low[channel] + (high[channel] - low[channel]) * tint
+                    });
+                    for channel in &mut color[..3] {
+                        *channel = (*channel * factor).clamp(0.0, 1.0);
+                    }
+                    MeshVertex {
+                        position: points[index],
+                        color,
+                    }
+                }));
+            }
+        }
+        let meshes = [land, water]
+            .into_iter()
+            .filter(|faces| !faces.is_empty())
+            .map(|triangles| Rc::new(Mesh { triangles }))
+            .collect();
+        Self {
+            meshes,
+            height_range,
+        }
+    }
+}
+
 struct Projection {
-    longitude: f64,
-    latitude: f64,
-    cos_lat: f64,
     scale: f64,
 }
 
 impl Projection {
+    fn world(settings: &config::Config) -> Self {
+        let map = &settings.layout.map;
+        Self {
+            scale: (map.width / 360.0).min(map.depth / 180.0),
+        }
+    }
+
     fn project(&self, latitude: f64, longitude: f64) -> Vec3 {
         Vec3::new(
-            ((longitude - self.longitude) * self.cos_lat * self.scale) as f32,
+            (longitude * self.scale) as f32,
             0.0,
-            -((latitude - self.latitude) * self.scale) as f32,
+            -(latitude * self.scale) as f32,
         )
     }
 }
 
-const MIN_COS_LAT: f64 = 0.01;
-const MIN_GEO_SPAN: f64 = 0.001;
 const MIN_TIME_SPAN: f64 = 1.0;
 const LAND_OFFSET: f32 = 0.005;
 const LAKE_OFFSET: f32 = 0.01;
@@ -562,20 +547,6 @@ fn timeline_positions(entries: &[Entry], width: f32, style: &config::Timeline) -
         positions.push(x as f32);
     }
     positions
-}
-
-fn plane(items: &mut Vec<Item>, position: Vec3, size: Vec2, rotation: Quat, color: [f32; 4]) {
-    items.push(Item::Plane(Plane {
-        transform: Transform {
-            space: Space::World,
-            offset: Vec2::ZERO,
-            translation: position,
-            rotation,
-            scale: Vec3::ONE,
-        },
-        size,
-        color,
-    }));
 }
 
 fn tube(items: &mut Vec<Item>, start: Vec3, end: Vec3, color: [f32; 4], settings: &config::Config) {
@@ -622,7 +593,10 @@ fn text(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use {
+        super::*,
+        crate::{composer::Place, geography::fixture},
+    };
 
     #[test]
     fn terrain_uses_vertex_colors() {
@@ -643,38 +617,33 @@ mod tests {
             let composition = Composition {
                 title: String::new(),
                 strand: Vec::new(),
-                map: Some(Map {
-                    bounds: Bounds {
-                        west: -1.0,
-                        east: 1.0,
-                        south: -1.0,
-                        north: 1.0,
-                    },
-                    markers: Vec::new(),
-                    land: vec![
-                        [
-                            [-1.0, 0.0, -100.0],
-                            [0.0, 0.0, 500.0],
-                            [0.0, 1.0, 500.0 + 3500.0 / 6.0],
-                        ],
-                        [
-                            [-1.0, 0.0, 500.0 + 3500.0 / 3.0],
-                            [0.0, 0.0, 2250.0],
-                            [0.0, 1.0, 500.0 + 7000.0 / 3.0],
-                        ],
-                        [
-                            [-1.0, 0.0, 4000.0 - 3500.0 / 6.0],
-                            [0.0, 0.0, 4000.0],
-                            [0.0, 1.0, 6000.0],
-                        ],
-                    ],
-                    lakes: vec![[[-1.0, 0.0, 4000.0], [0.0, 0.0, 4000.0], [0.0, 1.0, 4000.0]]],
-                    rivers: Vec::new(),
-                }),
+                places: Vec::new(),
             };
+            let map = [fixture(
+                &[
+                    [
+                        [-1.0, 0.0, -100.0],
+                        [0.0, 0.0, 500.0],
+                        [0.0, 1.0, 500.0 + 3500.0 / 6.0],
+                    ],
+                    [
+                        [-1.0, 0.0, 500.0 + 3500.0 / 3.0],
+                        [0.0, 0.0, 2250.0],
+                        [0.0, 1.0, 500.0 + 7000.0 / 3.0],
+                    ],
+                    [
+                        [-1.0, 0.0, 4000.0 - 3500.0 / 6.0],
+                        [0.0, 0.0, 4000.0],
+                        [0.0, 1.0, 6000.0],
+                    ],
+                ],
+                &[[[-1.0, 0.0, 4000.0], [0.0, 0.0, 4000.0], [0.0, 1.0, 4000.0]]],
+            )];
             let build_scene = |settings: &config::Config| {
                 build(
+                    &mut MeshCache::new(),
                     &composition,
+                    Some(&map),
                     &Config {
                         settings,
                         font: FontId(0),
@@ -756,30 +725,20 @@ mod tests {
     #[test]
     fn map_layers_align() {
         let settings = config::load(config::Kind::Dark).unwrap();
-        let layout = &settings.layout;
         let colors = &settings.theme.colors;
 
         let viewport = Vec2::new(800.0, 600.0);
         let output = build(
+            &mut MeshCache::new(),
             &Composition {
                 title: String::new(),
                 strand: Vec::new(),
-                map: Some(Map {
-                    bounds: Bounds {
-                        west: -1.0,
-                        east: 1.0,
-                        south: -1.0,
-                        north: 1.0,
-                    },
-                    markers: Vec::new(),
-                    land: vec![[[-1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]]],
-                    lakes: vec![[[-1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]]],
-                    rivers: vec![
-                        [[-1.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
-                        [[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
-                    ],
-                }),
+                places: Vec::new(),
             },
+            Some(&[fixture(
+                &[[[-1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]]],
+                &[[[-1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]]],
+            )]),
             &Config {
                 settings: &settings,
                 font: FontId(0),
@@ -788,29 +747,6 @@ mod tests {
             },
         )
         .unwrap();
-        // Strokes retain the shared projection and have no event-selection bindings.
-        let strokes: Vec<_> = output
-            .scene
-            .items
-            .iter()
-            .enumerate()
-            .filter_map(|(index, item)| {
-                let Item::Stroke(stroke) = item else {
-                    return None;
-                };
-                (stroke.color == colors.river.linear).then_some((index, stroke))
-            })
-            .collect();
-        assert_eq!(strokes.len(), 2);
-        for (index, stroke) in &strokes {
-            assert_eq!(stroke.width_px, layout.map.river_width);
-            assert!(!output.bindings.contains_key(index));
-        }
-        assert_eq!(strokes[0].1.start, Vec3::new(-4.0, SURFACE_OFFSET, 0.0));
-        assert_eq!(strokes[0].1.end, Vec3::new(0.0, SURFACE_OFFSET, 0.0));
-        assert_eq!(strokes[1].1.start, strokes[0].1.end);
-        assert_eq!(strokes[1].1.end, Vec3::new(0.0, SURFACE_OFFSET, -4.0));
-
         let fills: Vec<_> = output
             .scene
             .items
@@ -839,9 +775,19 @@ mod tests {
                     .map(|triangle| triangle.map(|vertex| vertex.position))
                     .collect::<Vec<_>>(),
                 [[
-                    Vec3::new(-4.0, height, 0.0),
+                    Vec3::new(
+                        -(settings.layout.map.width / 360.0).min(settings.layout.map.depth / 180.0)
+                            as f32,
+                        height,
+                        0.0
+                    ),
                     Vec3::new(0.0, height, 0.0),
-                    Vec3::new(0.0, height, -4.0),
+                    Vec3::new(
+                        0.0,
+                        height,
+                        -(settings.layout.map.width / 360.0).min(settings.layout.map.depth / 180.0)
+                            as f32
+                    ),
                 ]]
             );
         }
@@ -898,12 +844,13 @@ mod tests {
         let colors = &settings.theme.colors;
         let opacity = &settings.theme.opacity;
 
-        let place = Marker {
+        const ELEVATION_M: f64 = 1_000.0;
+
+        let place = Place {
             id: "bern".into(),
             label: "Bern".into(),
             latitude: 46.95,
             longitude: 7.45,
-            elevation: 0.0,
             emphasis: Emphasis::Normal,
         };
         let mut composition = Composition {
@@ -919,21 +866,20 @@ mod tests {
                     emphasis: Emphasis::Normal,
                 })
                 .collect(),
-            map: Some(Map {
-                bounds: Bounds {
-                    west: 6.0,
-                    east: 9.0,
-                    south: 46.0,
-                    north: 48.0,
-                },
-                markers: vec![place],
-                land: Vec::new(),
-                lakes: Vec::new(),
-                rivers: Vec::new(),
-            }),
+            places: vec![place],
         };
+        let mut map = vec![fixture(
+            &[[
+                [6.0, 46.0, ELEVATION_M],
+                [9.0, 46.0, ELEVATION_M],
+                [7.5, 49.0, ELEVATION_M],
+            ]],
+            &[],
+        )];
         let output = build(
+            &mut MeshCache::new(),
             &composition,
+            Some(&map),
             &Config {
                 settings: &settings,
                 font: FontId(0),
@@ -996,14 +942,23 @@ mod tests {
             .collect();
         assert_eq!(stems.len(), points.len());
         for (stem, point) in stems.iter().zip(&points) {
-            assert_eq!(stem.start, Vec3::new(point.x, 0.0, point.z));
+            assert_eq!(
+                stem.start,
+                Vec3::new(
+                    point.x,
+                    ELEVATION_M as f32 * layout.map.terrain.elevation_scale,
+                    point.z
+                )
+            );
             assert_eq!(stem.end, *point);
             assert_eq!(stem.color[3], opacity.tubes);
         }
 
         composition.strand[1].place = None;
         let output = build(
+            &mut MeshCache::new(),
             &composition,
+            Some(&map),
             &Config {
                 settings: &settings,
                 font: FontId(0),
@@ -1025,6 +980,21 @@ mod tests {
         let segment = segments[0];
         assert!(segment.start.abs_diff_eq(points[0], 0.001));
         assert!(segment.end.abs_diff_eq(points[2], 0.001));
+        map.clear();
+        assert!(matches!(
+            build(
+                &mut MeshCache::new(),
+                &composition,
+                Some(&map),
+                &Config {
+                    settings: &settings,
+                    font: FontId(0),
+                    viewport: Vec2::new(800.0, 500.0),
+                    timeline_offset: 0.0,
+                }
+            ),
+            Err(BuildError::MissingGround)
+        ));
     }
 
     #[test]
@@ -1033,7 +1003,7 @@ mod tests {
 
         let composition = Composition {
             title: "Example".into(),
-            map: None,
+            places: Vec::new(),
             strand: vec![Entry {
                 id: "unknown".into(),
                 label: "An event".into(),
@@ -1044,7 +1014,9 @@ mod tests {
             }],
         };
         let output = build(
+            &mut MeshCache::new(),
             &composition,
+            None,
             &Config {
                 settings: &settings,
                 font: FontId(0),

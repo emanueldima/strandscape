@@ -10,9 +10,7 @@
       "margin": 0.1,
       "min_margin": 1.0,
       "marker_size": 8.0,
-      "river_width": 1.0,
       "terrain": {
-        "sample_step": 3,
         "elevation_scale": 0.00002,
         "shading": 0.35
       }

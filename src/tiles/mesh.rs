@@ -29,6 +29,20 @@ pub(crate) struct Terrain {
 }
 
 impl Terrain {
+    #[cfg(test)]
+    pub(crate) fn fixture(mesh: Mesh) -> Self {
+        // Put every fixture face in the last cell, which every lookup selects.
+        let mut cells = vec![0; CELL_SPAN * CELL_SPAN];
+        cells.push(mesh.indices.len());
+        Self {
+            bounds: [-180.0, -90.0, 180.0, 90.0],
+            x: vec![-180.0; NODE_SPAN],
+            y: vec![90.0; NODE_SPAN],
+            cells,
+            mesh,
+        }
+    }
+
     pub(crate) fn height(&self, mut point: [f64; 2]) -> Option<f64> {
         if !point.iter().all(|value| value.is_finite()) {
             return None;
@@ -64,6 +78,69 @@ impl Terrain {
             }
         }
         None
+    }
+
+    // Append the mesh and its lookup grid so a worker can hand terrain to the main thread.
+    pub(crate) fn encode(&self, output: &mut Vec<u8>) {
+        self.mesh.encode(output);
+        write_slice(output, &self.bounds);
+        write_slice(output, &self.x);
+        write_slice(output, &self.y);
+        let cells: Vec<u64> = self.cells.iter().map(|&cell| cell as u64).collect();
+        write_slice(output, &cells);
+    }
+
+    // Read what `encode` wrote, advancing `input` past it.
+    pub(crate) fn decode(input: &mut &[u8]) -> Result<Self, TileError> {
+        let mesh = Mesh::decode(input)?;
+        let bounds = read_slice::<f64>(input)?
+            .try_into()
+            .map_err(|_| TileError::InvalidMessage)?;
+        let x = read_slice(input)?;
+        let y = read_slice(input)?;
+        let cells = read_slice::<u64>(input)?
+            .into_iter()
+            .map(|cell| usize::try_from(cell).map_err(|_| TileError::InvalidMessage))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        // Reject grids that `height` would index out of bounds.
+        if x.len() != NODE_SPAN
+            || y.len() != NODE_SPAN
+            || cells.len() != CELL_SPAN * CELL_SPAN + 1
+            || cells.windows(2).any(|pair| pair[0] > pair[1])
+            || cells.last() != Some(&mesh.indices.len())
+        {
+            return Err(TileError::InvalidMessage);
+        }
+        Ok(Self {
+            mesh,
+            bounds,
+            x,
+            y,
+            cells,
+        })
+    }
+}
+
+impl Mesh {
+    // Append vertex and index arrays in native byte order; both threads share one machine.
+    pub(crate) fn encode(&self, output: &mut Vec<u8>) {
+        write_slice(output, &self.vertices);
+        write_slice(output, &self.indices);
+    }
+
+    // Read what `encode` wrote, advancing `input` past it.
+    pub(crate) fn decode(input: &mut &[u8]) -> Result<Self, TileError> {
+        let vertices = read_slice(input)?;
+        let indices: Vec<[u32; 3]> = read_slice(input)?;
+        if indices
+            .iter()
+            .flatten()
+            .any(|&i| i as usize >= vertices.len())
+        {
+            return Err(TileError::InvalidMessage);
+        }
+        Ok(Self { vertices, indices })
     }
 }
 
@@ -115,7 +192,7 @@ pub(super) fn build(
                 Ok(output)
             })?;
             let fill = match &geometry {
-                Geometry::Polygons(polygons) => Some(terrain.fill(polygons)?),
+                Geometry::Polygons(polygons) => Some(terrain.fill(polygons)?.into()),
                 _ => None,
             };
             features.push(Feature {
@@ -131,7 +208,7 @@ pub(super) fn build(
         });
     }
     Ok(TileData {
-        terrain,
+        terrain: terrain.into(),
         layers: output,
     })
 }
@@ -505,4 +582,26 @@ fn integer(point: [f64; 2]) -> IntPoint<i64> {
 
 fn coordinate(point: IntPoint<i64>) -> [f64; 2] {
     [point.x as f64 * GRID_UNIT, point.y as f64 * GRID_UNIT]
+}
+
+// Write a length-prefixed slice, e.g. [1.0, 2.0] → 2u32 then 16 bytes.
+fn write_slice<T: bytemuck::Pod>(output: &mut Vec<u8>, values: &[T]) {
+    output.extend_from_slice(&(values.len() as u32).to_ne_bytes());
+    output.extend_from_slice(bytemuck::cast_slice(values));
+}
+
+// Copy a length-prefixed slice into aligned storage; the input bytes may be unaligned.
+fn read_slice<T: bytemuck::Pod>(input: &mut &[u8]) -> Result<Vec<T>, TileError> {
+    let (length, rest) = input
+        .split_first_chunk::<4>()
+        .ok_or(TileError::InvalidMessage)?;
+    let count = u32::from_ne_bytes(*length) as usize;
+    let size = count
+        .checked_mul(size_of::<T>())
+        .filter(|&size| size <= rest.len())
+        .ok_or(TileError::InvalidMessage)?;
+    let mut values = vec![T::zeroed(); count];
+    bytemuck::cast_slice_mut(&mut values).copy_from_slice(&rest[..size]);
+    *input = &rest[size..];
+    Ok(values)
 }

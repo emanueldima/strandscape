@@ -15,8 +15,7 @@
     "land": "#45674b",
     "foothill": "#9b905b",
     "highland": "#876a50",
-    "peak": "#c7cecd",
-    "river": "#50899e"
+    "peak": "#c7cecd"
   },
   "opacity": {
     "tubes": 0.5,

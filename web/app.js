@@ -5,7 +5,8 @@ async function run() {
   const status = document.getElementById('status');
   const fps = document.getElementById('fps');
   const defaultFont = 'https://raw.githubusercontent.com/google/fonts/main/ofl/abeezee/ABeeZee-Regular.ttf';
-  const fontUrl = new URLSearchParams(location.search).get('font') ?? defaultFont;
+  const query = new URLSearchParams(location.search);
+  const fontUrl = query.get('font') ?? defaultFont;
 
   function report(error) {
     status.textContent = `Strandscape: ${error.message ?? error}`;
@@ -21,25 +22,34 @@ async function run() {
     canvas.width = viewport[0];
     canvas.height = viewport[1];
     const themeQuery = matchMedia('(prefers-color-scheme: dark)');
-    const app = await WebApp.create(canvas, bytes, ...viewport,
+    // Tiles load in a worker so decoding and meshing never block drawing.
+    const worker = new Worker(new URL('./tile-worker.js', import.meta.url), { type: 'module' });
+    const app = await WebApp.create(canvas, worker, bytes, ...viewport,
       themeQuery.matches ? 'dark' : 'light');
+    let previousTileIds;
     app.draw();
+    logVisibleTiles();
     status.hidden = true;
 
-    // Count rendered frames without forcing redraws while the scene is idle.
-    const fpsInterval = 500;
-    let renderedFrames = 1;
-    let sampleStart = performance.now();
-    fps.hidden = false;
-    setInterval(() => {
-      const now = performance.now();
-      fps.textContent = `${Math.round(renderedFrames * 1000 / (now - sampleStart))} FPS`;
-      renderedFrames = 0;
-      sampleStart = now;
-    }, fpsInterval);
-
+    const sampleMs = 500;
+    const idleMs = 250;
+    let sampleStart = null;
+    let lastDrawEnd = null;
+    let intervals = 0;
+    let drawMs = 0;
     let frame = null;
-    function draw() {
+    let retryTimer = null;
+
+    function logVisibleTiles() {
+      const ids = app.visible_tiles();
+      const list = ids.join(' · ');
+      if (list === previousTileIds) return;
+
+      previousTileIds = list;
+      console.debug(`Visible tiles (${ids.length})`, list);
+    }
+
+    function draw(timestamp) {
       frame = null;
       try {
         const next = measure(canvas);
@@ -49,8 +59,36 @@ async function run() {
           app.resize(...next);
           viewport = next;
         }
-        app.draw();
-        renderedFrames += 1;
+        const start = performance.now();
+        if (app.draw()) requestDraw();
+        lastDrawEnd = performance.now();
+        logVisibleTiles();
+        app.fetch_next_tile()?.then(requestDraw, error => {
+          console.warn('Tile detail unavailable', error);
+          requestDraw();
+          if (retryTimer !== null) return;
+          retryTimer = setTimeout(() => {
+            retryTimer = null;
+            app.retry_tiles();
+            requestDraw();
+          }, 30000);
+        });
+
+        // The first redraw after idle starts the clock for the next frame interval.
+        if (sampleStart === null) {
+          sampleStart = timestamp;
+          return;
+        }
+        intervals += 1;
+        drawMs += lastDrawEnd - start;
+        const elapsed = timestamp - sampleStart;
+        if (elapsed >= sampleMs) {
+          fps.textContent = `${Math.round(intervals * 1000 / elapsed)} FPS · ${(drawMs / intervals).toFixed(1)} ms draw`;
+          fps.hidden = false;
+          sampleStart = timestamp;
+          intervals = 0;
+          drawMs = 0;
+        }
       } catch (error) {
         report(error);
       }
@@ -58,6 +96,11 @@ async function run() {
 
     function requestDraw() {
       if (frame !== null) return;
+      if (lastDrawEnd !== null && performance.now() - lastDrawEnd >= idleMs) {
+        sampleStart = null;
+        intervals = 0;
+        drawMs = 0;
+      }
       frame = requestAnimationFrame(draw);
     }
 

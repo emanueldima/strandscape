@@ -22,9 +22,8 @@ pub(crate) struct Hit {
 }
 
 pub(crate) enum Item {
-    Mesh(Mesh),
+    Mesh(std::rc::Rc<Mesh>),
     Plane(Plane),
-    Stroke(Stroke),
     Dot(Dot),
     Sphere(Sphere),
     Tube(Tube),
@@ -52,7 +51,8 @@ pub(crate) struct Mesh {
     pub(crate) triangles: Vec<[MeshVertex; 3]>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct MeshVertex {
     pub(crate) position: Vec3,
     pub(crate) color: [f32; 4],
@@ -61,13 +61,6 @@ pub(crate) struct MeshVertex {
 pub(crate) struct Plane {
     pub(crate) transform: Transform,
     pub(crate) size: Vec2,
-    pub(crate) color: [f32; 4],
-}
-
-pub(crate) struct Stroke {
-    pub(crate) start: Vec3,
-    pub(crate) end: Vec3,
-    pub(crate) width_px: f32,
     pub(crate) color: [f32; 4],
 }
 
@@ -432,16 +425,19 @@ mod tests {
                 Vec3::new(10.0, height + 0.4, 10.0),
                 Vec3::new(-10.0, height - 0.4, 10.0),
             ];
-            items.push(Item::Mesh(Mesh {
-                triangles: [[0, 1, 2], [0, 2, 3]]
-                    .map(|indices| {
-                        indices.map(|index| MeshVertex {
-                            position: vertices[index],
-                            color: [1.0; 4],
+            items.push(Item::Mesh(
+                Mesh {
+                    triangles: [[0, 1, 2], [0, 2, 3]]
+                        .map(|indices| {
+                            indices.map(|index| MeshVertex {
+                                position: vertices[index],
+                                color: [1.0; 4],
+                            })
                         })
-                    })
-                    .to_vec(),
-            }));
+                        .to_vec(),
+                }
+                .into(),
+            ));
         }
         check_map_zoom(items, 0.8, 0.04);
     }
@@ -669,19 +665,22 @@ mod tests {
                 radius: 1.0,
                 color: [1.0; 4],
             }),
-            Item::Mesh(Mesh {
-                triangles: vec![
-                    [
-                        Vec3::new(-1.0, -1.0, 3.0),
-                        Vec3::new(1.0, -1.0, 3.0),
-                        Vec3::new(0.0, 1.0, 3.0),
-                    ]
-                    .map(|position| MeshVertex {
-                        position,
-                        color: [1.0; 4],
-                    }),
-                ],
-            }),
+            Item::Mesh(
+                Mesh {
+                    triangles: vec![
+                        [
+                            Vec3::new(-1.0, -1.0, 3.0),
+                            Vec3::new(1.0, -1.0, 3.0),
+                            Vec3::new(0.0, 1.0, 3.0),
+                        ]
+                        .map(|position| MeshVertex {
+                            position,
+                            color: [1.0; 4],
+                        }),
+                    ],
+                }
+                .into(),
+            ),
         ]);
         let viewport = Vec2::new(800.0, 600.0);
         assert_eq!(

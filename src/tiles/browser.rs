@@ -1,8 +1,12 @@
-use {super::TileError, js_sys::Uint8Array, wasm_bindgen::JsCast, wasm_bindgen_futures::JsFuture};
+use {
+    super::TileError,
+    js_sys::{Promise, Uint8Array},
+    wasm_bindgen::{JsCast, prelude::wasm_bindgen},
+    wasm_bindgen_futures::JsFuture,
+};
 
 pub(super) async fn fetch_bytes(url: &str) -> Result<Vec<u8>, TileError> {
-    let window = web_sys::window().ok_or_else(|| TileError::Fetch("No browser window".into()))?;
-    let response = JsFuture::from(window.fetch_with_str(url))
+    let response = JsFuture::from(global_fetch(url))
         .await
         .map_err(|error| TileError::Fetch(format!("{url}: {error:?}")))?
         .dyn_into::<web_sys::Response>()
@@ -22,4 +26,11 @@ pub(super) async fn fetch_bytes(url: &str) -> Result<Vec<u8>, TileError> {
         .await
         .map_err(|error| TileError::Fetch(format!("{url}: {error:?}")))?;
     Ok(Uint8Array::new(&buffer).to_vec())
+}
+
+#[wasm_bindgen]
+extern "C" {
+    // Windows and workers both expose `fetch` globally; workers have no `window`.
+    #[wasm_bindgen(js_name = fetch)]
+    fn global_fetch(url: &str) -> Promise;
 }
