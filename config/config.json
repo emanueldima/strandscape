@@ -13,6 +13,10 @@
       "terrain": {
         "slope_exaggeration": 57.0,
         "shading_strength": 0.35
+      },
+      "grid": {
+        "step_degrees": 30,
+        "opacity": 0.25
       }
     },
     "events": {

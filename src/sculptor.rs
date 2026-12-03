@@ -60,8 +60,6 @@ pub(crate) struct Config<'a> {
     pub(crate) timeline_offset: f32,
     pub(crate) debug: Debug,
     pub(crate) gaps: &'a [Gap],
-    // Undrawn tiles supplying ground heights outside the drawn ones.
-    pub(crate) fallback: &'a [TileData],
 }
 
 // Tile outlines and IDs drawn over the map.
@@ -75,8 +73,6 @@ pub(crate) enum Debug {
 pub(crate) enum BuildError {
     #[error("Invalid scene viewport")]
     InvalidViewport,
-    #[error("Missing ground height for a composition place")]
-    MissingGround,
 }
 
 pub(crate) fn build(
@@ -118,6 +114,7 @@ pub(crate) fn build(
     let projection = if let Some(map) = map {
         let projection = Projection::world(settings);
         let elevation_scale = projection.elevation_scale();
+        grid(&mut items, &projection, settings);
         for tile in map {
             let prepared = cache
                 .entry(tile.id)
@@ -133,7 +130,7 @@ pub(crate) fn build(
         // Event places take precedence over other names; a selected one has rank zero.
         let event_ranks = composition.strand.len() as u32 + 1;
         for marker in &composition.places {
-            let elevation = ground_height(map, config, [marker.longitude, marker.latitude])?;
+            let elevation = ground_height(map, config, [marker.longitude, marker.latitude]);
             let point = projection.project(marker.latitude, marker.longitude)
                 + Vec3::Y * (elevation as f32 * elevation_scale);
             let color = if marker.emphasis == Emphasis::Selected {
@@ -226,7 +223,7 @@ pub(crate) fn build(
             // Keep unknown events on the HUD while joining the surrounding located dots.
             continue;
         };
-        let elevation = ground_height(map, config, [place.longitude, place.latitude])?;
+        let elevation = ground_height(map, config, [place.longitude, place.latitude]);
         let ground = projection.project(place.latitude, place.longitude)
             + Vec3::Y * (elevation as f32 * projection.elevation_scale());
         // Keep event positions in world units; rendering sizes dots and tubes in pixels.
@@ -621,19 +618,40 @@ impl Projection {
     }
 }
 
-// Sample the drawn surface at a longitude/latitude, or undrawn tiles elsewhere.
-fn ground_height(
-    map: &[TileData],
-    config: &Config<'_>,
-    point: [f64; 2],
-) -> Result<f64, BuildError> {
+// Sample the drawn surface at a longitude/latitude; sea level where no tile is drawn.
+fn ground_height(map: &[TileData], config: &Config<'_>, point: [f64; 2]) -> f64 {
     // Only the cut piece of a gap's source is drawn.
     let gaps = config.gaps.iter().filter(|gap| gap.contains(point));
     map.iter()
         .chain(gaps.map(|gap| &gap.source))
-        .chain(config.fallback)
         .find_map(|tile| tile.terrain.height(point))
-        .ok_or(BuildError::MissingGround)
+        .unwrap_or(0.0)
+}
+
+// Draw meridians and parallels over the whole world, so it keeps its shape before tiles load.
+fn grid(items: &mut Vec<Item>, projection: &Projection, settings: &config::Config) {
+    // Stay above the highest summit, so terrain never hides a line.
+    let height = Vec3::Y * (EARTH_ELEVATION_M[1] as f32 * projection.elevation_scale());
+    let style = &settings.layout.map.grid;
+    let [red, green, blue, _] = settings.theme.colors.muted.linear;
+    let mut line = |ends: [(i32, i32); 2]| {
+        let [start, end] = ends.map(|(latitude, longitude)| {
+            projection.project(f64::from(latitude), f64::from(longitude)) + height
+        });
+        items.push(Item::Tube(Tube {
+            start,
+            end,
+            lifts: [0.0; 2],
+            radius: GRID_WIDTH_PX * 0.5,
+            color: [red, green, blue, style.opacity],
+        }));
+    };
+    for longitude in (-180..=180).step_by(style.step_degrees) {
+        line([(-90, longitude), (90, longitude)]);
+    }
+    for latitude in (-90..=90).step_by(style.step_degrees) {
+        line([(latitude, -180), (latitude, 180)]);
+    }
 }
 
 // Outline a tile and print its ID inside the northwest corner, e.g. "2/1/1".
@@ -677,6 +695,7 @@ fn outline_tile(
     );
 }
 
+const GRID_WIDTH_PX: f32 = 1.0;
 const TILE_LABEL_INSET_PX: f32 = 4.0;
 const MIN_TIME_SPAN: f64 = 1.0;
 const METERS_PER_DEGREE: f64 = 111_195.0;
@@ -938,7 +957,6 @@ mod tests {
                 timeline_offset: 0.0,
                 debug: Debug::Hidden,
                 gaps: &[gap],
-                fallback: &[],
             },
         )
         .unwrap();
@@ -954,6 +972,54 @@ mod tests {
         names.sort();
         let names: Vec<_> = names.into_iter().map(|(_, name)| name).collect();
         assert_eq!(names, ["Frequent", "Rare", "City"]);
+    }
+
+    #[test]
+    fn grid_covers_world_without_tiles() {
+        let mut settings = config::load(config::Kind::Dark).unwrap();
+        settings.layout.map.grid.step_degrees = 30;
+        let composition = Composition {
+            title: String::new(),
+            strand: Vec::new(),
+            places: Vec::new(),
+        };
+        let output = build(
+            &mut MeshCache::new(),
+            &composition,
+            Some(&[]),
+            &Config {
+                settings: &settings,
+                font: FontId(0),
+                viewport: Vec2::new(800.0, 600.0),
+                timeline_offset: 0.0,
+                debug: Debug::Hidden,
+                gaps: &[],
+            },
+        )
+        .unwrap();
+        let lines: Vec<_> = output
+            .scene
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Tube(tube) => Some(tube),
+                _ => None,
+            })
+            .collect();
+
+        // 13 meridians and 7 parallels, all above Everest.
+        assert_eq!(lines.len(), 20);
+        let projection = Projection::world(&settings);
+        let summit = 8849.0 * projection.elevation_scale();
+        let corner = projection.project(90.0, 180.0);
+        for line in &lines {
+            assert!(line.start.y > summit && line.end.y == line.start.y);
+            let size = (line.end - line.start).abs();
+            assert!(size.x == corner.x * 2.0 || size.z == -corner.z * 2.0);
+        }
+        // The equator and the prime meridian cross at the origin.
+        assert!(lines.iter().any(|l| l.start.x == 0.0 && l.end.x == 0.0));
+        assert!(lines.iter().any(|l| l.start.z == 0.0 && l.end.z == 0.0));
     }
 
     #[test]
@@ -987,7 +1053,6 @@ mod tests {
                     timeline_offset: 0.0,
                     debug,
                     gaps: &[],
-                    fallback: &[],
                 },
             )
             .unwrap()
@@ -1070,7 +1135,6 @@ mod tests {
                         timeline_offset: 0.0,
                         debug: Debug::Hidden,
                         gaps: &[],
-                        fallback: &[],
                     },
                 )
                 .unwrap()
@@ -1168,7 +1232,6 @@ mod tests {
                 timeline_offset: 0.0,
                 debug: Debug::Hidden,
                 gaps: &[],
-                fallback: &[],
             },
         )
         .unwrap();
@@ -1297,7 +1360,7 @@ mod tests {
                 .collect(),
             places: vec![place],
         };
-        let mut map = vec![fixture(
+        let map = vec![fixture(
             &[[
                 [6.0, 46.0, ELEVATION_M],
                 [9.0, 46.0, ELEVATION_M],
@@ -1316,7 +1379,6 @@ mod tests {
                 timeline_offset: 0.0,
                 debug: Debug::Hidden,
                 gaps: &[],
-                fallback: &[],
             },
         )
         .unwrap();
@@ -1398,7 +1460,6 @@ mod tests {
                 timeline_offset: 0.0,
                 debug: Debug::Hidden,
                 gaps: &[],
-                fallback: &[],
             },
         )
         .unwrap();
@@ -1415,24 +1476,28 @@ mod tests {
         let segment = segments[0];
         assert!(segment.start.abs_diff_eq(points[0], 0.001));
         assert!(segment.end.abs_diff_eq(points[2], 0.001));
-        map.clear();
-        assert!(matches!(
-            build(
-                &mut MeshCache::new(),
-                &composition,
-                Some(&map),
-                &Config {
-                    settings: &settings,
-                    font: FontId(0),
-                    viewport: Vec2::new(800.0, 500.0),
-                    timeline_offset: 0.0,
-                    debug: Debug::Hidden,
-                    gaps: &[],
-                    fallback: &[],
-                }
-            ),
-            Err(BuildError::MissingGround)
-        ));
+
+        // Before any tile loads, events stand at sea level.
+        let output = build(
+            &mut MeshCache::new(),
+            &composition,
+            Some(&[]),
+            &Config {
+                settings: &settings,
+                font: FontId(0),
+                viewport: Vec2::new(800.0, 500.0),
+                timeline_offset: 0.0,
+                debug: Debug::Hidden,
+                gaps: &[],
+            },
+        )
+        .unwrap();
+        let mut stems = output.scene.items.iter().filter_map(|item| match item {
+            Item::Tube(tube) if tube.color[..3] == colors.stem.linear[..3] => Some(tube),
+            _ => None,
+        });
+        assert!(stems.next().is_some_and(|stem| stem.start.y == 0.0));
+        assert!(stems.all(|stem| stem.start.y == 0.0));
     }
 
     #[test]
@@ -1462,7 +1527,6 @@ mod tests {
                 timeline_offset: 0.0,
                 debug: Debug::Hidden,
                 gaps: &[],
-                fallback: &[],
             },
         )
         .unwrap();

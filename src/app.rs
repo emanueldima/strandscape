@@ -22,16 +22,12 @@ use crate::{
     text::{FontConfig, FontSystem},
 };
 pub(crate) use crate::{render::Viewport, sculptor::Debug};
-#[cfg(target_arch = "wasm32")]
-use futures_util::future::try_join_all;
 
 pub(crate) struct App {
     settings: config::Config,
     dataset: Dataset,
     geography: Vec<geography::TileData>,
     gaps: Vec<sculptor::Gap>,
-    // Always loaded, for coarse coverage and off-screen ground heights.
-    world: Vec<geography::TileData>,
     tiles: Rc<RefCell<TileStore>>,
     mesh_cache: sculptor::MeshCache,
     // Tiles the last draw was missing, most urgent first.
@@ -67,9 +63,6 @@ pub(crate) enum AppError {
     Config(#[from] config::ConfigError),
     #[error(transparent)]
     Events(#[from] events::DataError),
-    #[cfg(target_arch = "wasm32")]
-    #[error(transparent)]
-    Geography(#[from] geography::TileError),
     #[error(transparent)]
     Font(#[from] FontError),
     #[error(transparent)]
@@ -98,42 +91,22 @@ impl App {
 
         let dataset = Dataset::parse(include_bytes!("../data/einstein.json"))?;
         let composition = composer::build(&dataset, None)?;
-        let mut loaders: Vec<_> = workers
-            .into_iter()
-            .map(geography::TileLoader::new)
-            .collect();
-        let mut world = Vec::new();
-        for y in 0..1 << WORLD_ZOOM {
-            for x in 0..1 << WORLD_ZOOM {
-                world.push(TileInfo {
-                    zoom: WORLD_ZOOM,
-                    x,
-                    y,
-                });
-            }
-        }
-        // Each loader takes one tile at a time.
-        let mut geography = Vec::new();
-        for ids in world.chunks(loaders.len()) {
-            let loads = loaders.iter_mut().zip(ids).map(|(l, id)| l.load(*id));
-            geography.extend(try_join_all(loads).await?);
-        }
         let size = (Vec2::new(viewport.width as f32, viewport.height as f32)
             / viewport.scale_factor as f32)
             .max(Vec2::ONE);
         let mut mesh_cache = sculptor::MeshCache::new();
+        // Start without tiles; draws add them as they load.
         let output = build_scene(
             &mut mesh_cache,
             &composition,
             &SceneConfig {
                 settings: &settings,
-                geography: &geography,
+                geography: &[],
                 font: FONT,
                 viewport: size,
                 timeline_offset: 0.0,
                 debug: Debug::Shown,
                 gaps: &[],
-                fallback: &[],
             },
         )?;
         let renderer = Renderer::new(
@@ -150,18 +123,16 @@ impl App {
                 settings,
                 dataset,
                 tiles: Rc::new(RefCell::new(TileStore {
-                    loaded: geography
-                        .iter()
-                        .cloned()
-                        .map(|data| (data.id, LoadedTile { data, used: 0 }))
-                        .collect(),
+                    loaded: BTreeMap::new(),
                     frame: 0,
-                    idle_loaders: loaders,
+                    idle_loaders: workers
+                        .into_iter()
+                        .map(geography::TileLoader::new)
+                        .collect(),
                     loading: Vec::new(),
                     failed: Vec::new(),
                 })),
-                world: geography.clone(),
-                geography,
+                geography: Vec::new(),
                 gaps: Vec::new(),
                 mesh_cache,
                 needed: Vec::new(),
@@ -203,14 +174,7 @@ impl App {
 
     pub(crate) fn draw(&mut self) -> Result<bool, AppError> {
         let wanted = self.select_tiles()?;
-        // World tiles stay loaded; sculptor builds their meshes on demand.
-        let finer = self.mesh_cache.keys().filter(|id| id.zoom > WORLD_ZOOM);
-        let ready: Vec<_> = self
-            .world
-            .iter()
-            .map(|tile| tile.id)
-            .chain(finer.copied())
-            .collect();
+        let ready: Vec<_> = self.mesh_cache.keys().copied().collect();
         let Plan {
             active,
             gaps,
@@ -281,7 +245,7 @@ impl App {
         Ok(true)
     }
 
-    // Name the drawn tiles and gaps, e.g. "9/266/180" and "9/267/180 from 1/1/0".
+    // Name the drawn tiles and gaps, e.g. "9/266/180" and "9/267/180 from 7/66/45".
     pub(crate) fn active_tiles(&self) -> Vec<String> {
         let name = |id: TileInfo| format!("{}/{}/{}", id.zoom, id.x, id.y);
         let tiles = self.geography.iter().map(|tile| name(tile.id));
@@ -340,7 +304,7 @@ impl App {
             clip,
             frame,
             &TileDetail {
-                min_zoom: WORLD_ZOOM,
+                min_zoom: MIN_ZOOM,
                 max_zoom: MAX_ZOOM,
                 eye: camera.eye(),
                 split_ratio: f64::from(MAX_TILE_PX / camera.focal_length(self.viewport.y)),
@@ -438,7 +402,6 @@ impl App {
                 viewport: self.viewport,
                 timeline_offset,
                 debug: self.debug,
-                fallback: &self.world,
             },
         )?;
         // Resize, selection, and timeline scrolling preserve the user's camera.
@@ -451,7 +414,7 @@ impl App {
 }
 
 impl TileStore {
-    // Cover the wanted tiles with ready ones, which include all world tiles.
+    // Cover the wanted tiles with ready ones; areas without any stay empty.
     fn plan(&self, wanted: &[TileInfo], ready: &[TileInfo]) -> Plan {
         // Ignore ready tiles elsewhere, and ones too fine to fill a wanted tile cheaply.
         let useful: Vec<_> = ready
@@ -463,18 +426,12 @@ impl TileStore {
                 })
             })
             .collect();
-        let mut pieces = Vec::new();
-        for y in 0..1 << WORLD_ZOOM {
-            for x in 0..1 << WORLD_ZOOM {
-                let root = TileInfo {
-                    zoom: WORLD_ZOOM,
-                    x,
-                    y,
-                };
-                pieces.extend(cover(root, wanted, &useful, root));
-            }
-        }
-        let (active, gaps): (Vec<_>, Vec<_>) = pieces
+        let world = TileInfo {
+            zoom: 0,
+            x: 0,
+            y: 0,
+        };
+        let (active, gaps): (Vec<_>, Vec<_>) = cover(world, wanted, &useful, None)
             .into_iter()
             .partition(|(area, source)| area == source);
         let active = active.into_iter().map(|(area, _)| area).collect();
@@ -482,7 +439,7 @@ impl TileStore {
         // After a long jump, load a few coarse tiles first as a quick preview.
         let mut needed = Vec::new();
         for id in wanted {
-            let zoom = id.zoom.saturating_sub(PREVIEW_LEVELS).max(WORLD_ZOOM);
+            let zoom = id.zoom.saturating_sub(PREVIEW_LEVELS).max(MIN_ZOOM);
             let preview = id.ancestor(zoom);
             if !needed.contains(&preview)
                 && !(zoom..=id.zoom).any(|z| ready.contains(&id.ancestor(z)))
@@ -509,7 +466,7 @@ impl TileStore {
         })
     }
 
-    // Drop the least recently used tiles over the limit, sparing `keep` and the world tiles.
+    // Drop the least recently used tiles over the limit, sparing `keep`.
     fn evict(&mut self, keep: &[TileInfo]) -> Vec<TileInfo> {
         self.frame += 1;
         for id in keep {
@@ -520,7 +477,7 @@ impl TileStore {
         let mut unused: Vec<_> = self
             .loaded
             .iter()
-            .filter(|(id, tile)| id.zoom > WORLD_ZOOM && tile.used < self.frame)
+            .filter(|(_, tile)| tile.used < self.frame)
             .map(|(id, tile)| (tile.used, *id))
             .collect();
         unused.sort();
@@ -543,20 +500,25 @@ struct Plan {
 
 // Cover the wanted parts of `tile` with (area, source) pieces, where `coarser` fills gaps.
 // Example: with 2/2/1 and 3/4/2 ready but not 3/5/2, draw 3/4/2 and cut 3/5/2 from 2/2/1.
+// Without 2/2/1, leave 3/5/2 empty.
 fn cover(
     tile: TileInfo,
     wanted: &[TileInfo],
     ready: &[TileInfo],
-    coarser: TileInfo,
+    coarser: Option<TileInfo>,
 ) -> Vec<(TileInfo, TileInfo)> {
     let complete = wanted.iter().any(|id| tile.within(*id));
     if !complete && !wanted.iter().any(|id| id.within(tile)) {
         return Vec::new();
     }
-    let source = if ready.contains(&tile) { tile } else { coarser };
+    let source = if ready.contains(&tile) {
+        Some(tile)
+    } else {
+        coarser
+    };
     // Stop at a sharp enough tile, or when nothing finer can replace any part of this one.
-    if complete && source == tile || !ready.iter().any(|id| *id != tile && id.within(tile)) {
-        return vec![(tile, source)];
+    if complete && source == Some(tile) || !ready.iter().any(|id| *id != tile && id.within(tile)) {
+        return source.map(|source| (tile, source)).into_iter().collect();
     }
     tile.children()
         .into_iter()
@@ -564,7 +526,7 @@ fn cover(
         .collect()
 }
 
-const WORLD_ZOOM: u8 = 1;
+const MIN_ZOOM: u8 = 1;
 // Place coordinates are accurate to about 1 km; finer tiles would add nothing.
 const MAX_ZOOM: u8 = 10;
 const PREVIEW_LEVELS: u8 = 2;
@@ -585,7 +547,6 @@ struct SceneConfig<'a> {
     viewport: Vec2,
     timeline_offset: f32,
     debug: Debug,
-    fallback: &'a [geography::TileData],
 }
 
 // Assemble independent inputs here so composer only handles event semantics.
@@ -605,7 +566,6 @@ fn build_scene(
             timeline_offset: config.timeline_offset,
             debug: config.debug,
             gaps: config.gaps,
-            fallback: config.fallback,
         },
     )?)
 }
@@ -626,14 +586,23 @@ mod tests {
         let tile = |zoom, x, y| TileInfo { zoom, x, y };
         let root = tile(1, 1, 0);
 
-        // With nothing ready, the world tile covers its wanted descendants.
+        // With nothing ready, the map is empty.
         let wanted = [tile(3, 4, 2), tile(3, 5, 2), tile(3, 6, 2)];
+        let plan = store.plan(&wanted, &[]);
+        assert!(plan.active.is_empty() && plan.gaps.is_empty());
+        assert_eq!(plan.needed, [root, wanted[0], wanted[1], wanted[2]]);
+        // Areas without a ready or coarser tile stay empty.
+        let plan = store.plan(&wanted, &wanted[..1]);
+        assert_eq!(plan.active, wanted[..1]);
+        assert!(plan.gaps.is_empty());
+
+        // A coarse tile covers its wanted descendants.
         let plan = store.plan(&wanted, &[root]);
         assert_eq!(plan.active, [root]);
         assert!(plan.gaps.is_empty());
         assert_eq!(plan.needed, wanted);
 
-        // Ready tiles stay while a piece of the world tile stands in for the missing one.
+        // Ready tiles stay while a piece of the coarse tile stands in for the missing one.
         let plan = store.plan(&wanted, &[root, wanted[0], wanted[1]]);
         assert_eq!(plan.active, wanted[..2]);
         assert_eq!(plan.gaps, [(tile(2, 3, 1), root)]);
@@ -658,7 +627,7 @@ mod tests {
         let tile = |zoom, x, y| TileInfo { zoom, x, y };
         let root = tile(1, 1, 0);
 
-        // A missing tile reuses its ready child; the world tile fills the other quarters.
+        // A missing tile reuses its ready child; a coarse tile fills the other quarters.
         let wanted = [tile(8, 133, 90)];
         let [child, others @ ..] = wanted[0].children();
         let plan = store.plan(&wanted, &[root, child]);
@@ -715,21 +684,15 @@ mod tests {
     fn evicts_least_recently_used() {
         let mut store = store();
         let tile = |x| TileInfo { zoom: 9, x, y: 0 };
-        let world = TileInfo {
-            zoom: WORLD_ZOOM,
-            x: 0,
-            y: 0,
-        };
-        let ids: Vec<_> = (0..MAX_LOADED_TILES as u32).map(tile).collect();
-        for id in ids.iter().chain([&world]) {
+        let ids: Vec<_> = (0..=MAX_LOADED_TILES as u32).map(tile).collect();
+        for id in &ids {
             let mut data = geography::fixture(&[], &[]);
             data.id = *id;
             store.loaded.insert(*id, LoadedTile { data, used: 0 });
         }
 
-        // One tile over the limit: the only one left out goes, and the world tile stays.
+        // One tile over the limit: the only one left out goes.
         assert_eq!(store.evict(&ids[1..]), [ids[0]]);
-        assert!(store.loaded.contains_key(&world));
         assert!(store.evict(&ids[2..]).is_empty());
 
         // Tiles in use are kept even over the limit.
@@ -765,7 +728,6 @@ mod tests {
                     timeline_offset: 0.0,
                     debug: Debug::Hidden,
                     gaps: &[],
-                    fallback: &[],
                 },
             )
             .unwrap();
@@ -801,7 +763,6 @@ mod tests {
                     timeline_offset: 0.0,
                     debug: Debug::Hidden,
                     gaps: &[],
-                    fallback: &[],
                 },
             )
             .unwrap();
@@ -849,7 +810,6 @@ mod tests {
                 timeline_offset: 0.0,
                 debug: Debug::Hidden,
                 gaps: &[],
-                fallback: &[],
             },
         )
         .unwrap();
@@ -909,7 +869,6 @@ mod tests {
                 timeline_offset: 0.0,
                 debug: Debug::Hidden,
                 gaps: &[],
-                fallback: &[],
             },
         )
         .unwrap();
@@ -969,7 +928,6 @@ mod tests {
                     timeline_offset: 50.0,
                     debug: Debug::Hidden,
                     gaps: &[],
-                    fallback: &[],
                 },
             )
             .unwrap()
@@ -1033,14 +991,14 @@ mod tests {
                 timeline_offset: 0.0,
                 debug: Debug::Hidden,
                 gaps: &[],
-                fallback: &[],
             },
         )
         .unwrap();
         for item in &output.scene.items {
             match item {
                 Item::Sphere(sphere) => assert_eq!(sphere.radius, 5.0),
-                Item::Tube(tube) => {
+                // The grid keeps its own width and opacity.
+                Item::Tube(tube) if tube.color[..3] != settings.theme.colors.muted.linear[..3] => {
                     assert_eq!(tube.radius, 1.5);
                     assert_eq!(tube.color[3], 0.8);
                 }
@@ -1075,7 +1033,6 @@ mod tests {
                     timeline_offset: 0.0,
                     debug: Debug::Hidden,
                     gaps: &[],
-                    fallback: &[],
                 },
             )
             .unwrap();
@@ -1123,7 +1080,6 @@ mod tests {
                 timeline_offset: 0.0,
                 debug: Debug::Hidden,
                 gaps: &[],
-                fallback: &[],
             },
         )
         .unwrap();
@@ -1203,7 +1159,6 @@ mod tests {
                 timeline_offset: 0.0,
                 debug: Debug::Hidden,
                 gaps: &[],
-                fallback: &[],
             },
         )
         .unwrap();
@@ -1285,7 +1240,6 @@ mod tests {
                     timeline_offset: offset,
                     debug: Debug::Hidden,
                     gaps: &[],
-                    fallback: &[],
                 },
             )
             .unwrap();
@@ -1354,7 +1308,6 @@ mod tests {
                     timeline_offset: 0.0,
                     debug: Debug::Hidden,
                     gaps: &[],
-                    fallback: &[],
                 },
             )
             .unwrap();
@@ -1551,7 +1504,6 @@ mod tests {
                 timeline_offset: 0.0,
                 debug: Debug::Hidden,
                 gaps: &[],
-                fallback: &[],
             };
             let first =
                 build_scene(&mut sculptor::MeshCache::new(), &composition, &config).unwrap();

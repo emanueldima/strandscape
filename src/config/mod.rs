@@ -30,6 +30,7 @@ pub(crate) struct Map {
     pub(crate) min_margin: f64,
     pub(crate) marker_size: f32,
     pub(crate) terrain: Terrain,
+    pub(crate) grid: Grid,
 }
 
 #[derive(Deserialize)]
@@ -40,6 +41,15 @@ pub(crate) struct Terrain {
     pub(crate) slope_exaggeration: f32,
     // How much light and shadow change the land colors, from 0 (not at all) to 1.
     pub(crate) shading_strength: f32,
+}
+
+// Longitude/latitude lines over the map.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Grid {
+    // Divides 90, so lines fall on the equator, the poles, and the prime meridian.
+    pub(crate) step_degrees: usize,
+    pub(crate) opacity: f32,
 }
 
 #[derive(Deserialize)]
@@ -154,6 +164,13 @@ fn parse(json: &str, kind: Kind) -> Result<Config, ConfigError> {
     {
         return Err(ConfigError::Layout("map.terrain.shading_strength"));
     }
+    let grid = &layout.map.grid;
+    if grid.step_degrees == 0 || !90_usize.is_multiple_of(grid.step_degrees) {
+        return Err(ConfigError::Layout("map.grid.step_degrees"));
+    }
+    if !grid.opacity.is_finite() || !(0.0..=1.0).contains(&grid.opacity) {
+        return Err(ConfigError::Layout("map.grid.opacity"));
+    }
     if !layout.field_of_view.is_finite()
         || layout.field_of_view <= 0.0
         || layout.field_of_view >= 180.0
@@ -216,12 +233,15 @@ mod tests {
                 Err(ConfigError::Layout(_))
             ));
         }
-        for (field, value) in [
-            ("slope_exaggeration", serde_json::json!(0)),
-            ("shading_strength", serde_json::json!(1.1)),
+        for (section, field, value) in [
+            ("terrain", "slope_exaggeration", serde_json::json!(0)),
+            ("terrain", "shading_strength", serde_json::json!(1.1)),
+            ("grid", "step_degrees", serde_json::json!(0)),
+            ("grid", "step_degrees", serde_json::json!(40)),
+            ("grid", "opacity", serde_json::json!(1.1)),
         ] {
             let mut file = original.clone();
-            file["layout"]["map"]["terrain"][field] = value;
+            file["layout"]["map"][section][field] = value;
             assert!(matches!(
                 parse(&file.to_string(), Kind::Dark),
                 Err(ConfigError::Layout(_))

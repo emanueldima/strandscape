@@ -51,11 +51,12 @@ web/app.js
 │   ├── config::load(browser preference) → layout + named theme
 │   ├── events::Dataset::parse(json) → Dataset
 │   ├── composer::build(dataset, selected) → event composition
-│   ├── geography::TileLoader::load(address) × 4, one per worker at a time → four TileData values
-│   │   └── worker: TileWorker::load → geography::fetch_tile → tiles::TileSource::fetch_tile
-│   │       └── geography::encode → transferred bytes → geography::decode
-│   └── sculptor::build(composition, tiles, config) → scene + selection bindings
+│   └── sculptor::build(composition, no tiles, config) → scene + selection bindings
 │       └── scene::Scene::new(config)
+├── WebApp::fetch_next_tile() → app::App::fetch_next(), one per idle worker after each draw
+│   └── geography::TileLoader::load(address) → TileData
+│       └── worker: TileWorker::load → geography::fetch_tile → tiles::TileSource::fetch_tile
+│           └── geography::encode → transferred bytes → geography::decode
 └── WebApp::draw() → app::App::draw()
     └── render::Renderer::draw(scene)
         ├── camera::Camera::clip_from_world(...)
@@ -67,10 +68,10 @@ web/app.js
 ```
 
 `composer::Composition` owns the title, chronological strand, and distinct places.
-App retains the four zoom-one tiles and recently used finer ones. Sculptor projects the tiles into the
+App retains recently used tiles. Sculptor projects the tiles into the
 same world frame and samples their terrain meshes at place coordinates to position
 markers and stem feet. Event heights continue to encode time independently.
-A missing required ground height returns a build error. Composer has no geography,
+Places outside the drawn tiles stand at sea level. Composer has no geography,
 layout, font, viewport, or scene dependency.
 
 The current experiment uses one map with a chronological polyline above it.
@@ -78,6 +79,7 @@ Each active tile supplies terrain and water polygons. Terrain relief uses the sa
 Per-vertex colors blend through green, muted yellow, brown, and gray-white, with evenly spaced stops from 500–4,000 m, interpolated by the shader.
 Water polygons, place markers, and stem feet follow the same surface;
 event heights continue to encode time independently of terrain.
+Muted longitude/latitude lines cover the whole world, with or without tiles, just above the highest summit.
 Place markers are 50%-opacity discs with names close to their right. Their world-positioned
 overlay layer draws above terrain/events and below the HUD, so relief cannot hide them.
 Disc diameters (8 CSS pixels), label font sizes (12 CSS pixels), and gaps (2 CSS pixels)
@@ -119,6 +121,8 @@ Colors use sRGB `#RRGGBB` or `#RRGGBBAA` notation.
 (1 is real), and `shading_strength` (0–1) sets how much light and shadow change the colors. Theme `colors.land`, `colors.foothill`, `colors.highland`, and `colors.peak`
 set the elevation palette.
 Theme `colors.water_label` colors sea and lake names. Theme `opacity.labels` sets the opacity of names other than event places.
+`layout.map.grid` sets the longitude/latitude lines: `step_degrees` is their spacing, a divisor of 90 (smaller is denser),
+and `opacity` (0–1) their strength; 0 hides them.
 Theme `opacity.places` sets disc opacity. `layout.map.marker_size` and `layout.text.label_gap` set the disc diameter
 and name gap in CSS pixels; `layout.text.size × layout.text.scale` sets place-label font size.
 `layout.events.radius` sets event-dot radius in CSS pixels; `layout.line_width` sets
@@ -204,7 +208,7 @@ On each draw, the app asks `tile_selection` for the tiles that would show the vi
 detail: zooms 1–10, split when wider than 768 CSS pixels, 20 tiles at most. `TileStore::plan`
 covers them with ready tiles. Where one is missing, it keeps ready tiles up to three levels
 finer and fills the remaining gaps with pieces cut from the nearest ready coarser tile
-(`sculptor::Gap`, `scene::Mesh::crop`). Tiles therefore never overlap, and a missing tile
+(`sculptor::Gap`, `scene::Mesh::crop`). Areas without any stay empty, as at startup. Tiles therefore never overlap, and a missing tile
 never blurs its neighbors. After a jump of several levels, tiles two levels coarser load
 first as a preview. Three workers load tiles, nearest first, and each draw stages at most one tile's meshes and GPU buffers. Beyond 36 loaded
 tiles, the least recently used are freed with their meshes and buffers. Changing theme

@@ -2,6 +2,12 @@
 
 ## 2026-12-03
 
+- Request: draw a muted grid of major longitude/latitude lines with configurable density and opacity, and nothing where a tile is missing.
+- The new `sculptor::grid` draws 1-pixel lines over the whole world, above all terrain, in the `muted` color. The new `layout.map.grid` in `config.json` sets `step_degrees` (30, must divide 90) and `opacity` (0.25). Added grid and validation tests.
+
+- Request: show the app without waiting for the map.
+- `App::create` no longer loads tiles; level 1 tiles load, and are freed, like any other. `TileStore::plan` leaves areas empty where no tile, finer or coarser, is ready. Places outside the drawn tiles stand at sea level, so `sculptor::Config::fallback`, `BuildError::MissingGround`, and `AppError::Geography` are gone. A level 1 tile that fails to load is retried like the others instead of stopping the app. Removed the "Loading map tiles…" message. Extended the planning, eviction, and event-position tests.
+
 - Request: make the shading exaggeration tweakable, with clear names, in `config.json`.
 - In `layout.map.terrain`, `slope_exaggeration` (57) replaces `shading_scale`. It is a multiple of the real slope instead of world units per meter, so it no longer depends on the map's size. `shading` became `shading_strength`. The shaded-color test sets both values itself, so tuning the configuration cannot break it.
 

@@ -39,7 +39,6 @@ async function run() {
     showPolygons();
     document.getElementById('debug').hidden = !DEBUG;
     logActiveTiles();
-    status.hidden = true;
 
     const sampleMs = 500;
     let frames = 0;
