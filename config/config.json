@@ -15,7 +15,7 @@
         "shading_strength": 0.35
       },
       "grid": {
-        "step_degrees": 30,
+        "step_degrees": 10,
         "opacity": 0.25
       }
     },
