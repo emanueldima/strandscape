@@ -11,7 +11,7 @@
       "min_margin": 1.0,
       "marker_size": 8.0,
       "terrain": {
-        "slope_exaggeration": 57.0,
+        "slope_exaggeration": 10.0,
         "shading_strength": 0.35
       },
       "grid": {

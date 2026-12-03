@@ -50,6 +50,8 @@ pub(crate) struct Opacity {
     pub(crate) tubes: f32,
     pub(crate) labels: f32,
     pub(crate) places: f32,
+    pub(crate) tile_outlines: f32,
+    pub(crate) tile_ids: f32,
 }
 
 #[derive(Debug, Error)]
@@ -81,6 +83,8 @@ pub(super) fn load(name: &str, kind: Kind) -> Result<Theme, ThemeError> {
         ("tubes", theme.opacity.tubes),
         ("labels", theme.opacity.labels),
         ("places", theme.opacity.places),
+        ("tile_outlines", theme.opacity.tile_outlines),
+        ("tile_ids", theme.opacity.tile_ids),
     ] {
         if !value.is_finite() || !(0.0..=1.0).contains(&value) {
             return Err(ThemeError::Opacity(name));

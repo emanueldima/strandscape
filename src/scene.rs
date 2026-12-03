@@ -65,6 +65,7 @@ pub(crate) struct Plane {
     pub(crate) color: [f32; 4],
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Dot {
     pub(crate) transform: Transform,
     pub(crate) radius: f32,
@@ -108,12 +109,16 @@ pub(crate) struct MapLabel {
     // Lower is more important.
     pub(crate) rank: u32,
     pub(crate) anchor: Anchor,
+    // Drawn only while the label is shown.
+    pub(crate) dot: Option<Dot>,
 }
 
 // The part of a label that sits on its point. Only top-left labels can be picked.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Anchor {
     TopLeft,
+    // Middle of the left edge.
+    Left,
     Center,
 }
 

@@ -161,6 +161,12 @@ impl Renderer {
                     if layout.bounds[0] == 0.0 || layout.bounds[1] == 0.0 {
                         continue;
                     }
+                    if let Some(dot) = text.label.and_then(|label| label.dot) {
+                        let clip_from_local =
+                            dot.transform.clip_from_local(clip_from_world, viewport);
+                        list.planes[Layer::from(dot.transform.space) as usize]
+                            .extend(dot_vertices(&dot, clip_from_local));
+                    }
                     for glyph in layout.glyphs.iter() {
                         if let std::collections::hash_map::Entry::Vacant(entry) =
                             list.text.images.entry(glyph.key)
@@ -341,17 +347,16 @@ const QUAD: [[f32; 2]; 6] = [
 // Distance from the screen's center at which labels cannot reach it; the edge is at 1.
 const LABEL_REACH: f32 = 1.5;
 
-// Place text on screen, centering it on its point if its label asks for that.
+// Place text on screen, with its label's anchor on its point.
 fn text_matrix(text: &Text, layout: &TextLayout, clip_from_world: Mat4, viewport: Vec2) -> Mat4 {
     let matrix = text.transform.clip_from_local(clip_from_world, viewport);
-    if text
-        .label
-        .is_none_or(|label| label.anchor == Anchor::TopLeft)
-    {
-        return matrix;
-    }
     let [width, height] = layout.bounds;
-    matrix * Mat4::from_translation(Vec3::new(-width, height, 0.0) * 0.5)
+    let shift = match text.label.map(|label| label.anchor) {
+        None | Some(Anchor::TopLeft) => return matrix,
+        Some(Anchor::Left) => Vec3::new(0.0, height, 0.0),
+        Some(Anchor::Center) => Vec3::new(-width, height, 0.0),
+    };
+    matrix * Mat4::from_translation(shift * 0.5)
 }
 
 fn sort_tubes(tubes: &mut [Tube], clip_from_world: Mat4) {

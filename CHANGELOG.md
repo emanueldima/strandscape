@@ -2,6 +2,12 @@
 
 ## 2026-12-03
 
+- Request: add a small gray disc for each place with a label.
+- City names now stand to the right of a 4-pixel disc at the city's exact position. `scene::MapLabel` gained an optional `dot`, which `Renderer::draw` shows only with its name, and `Anchor` gained `Left`. Waters stay centered without a disc; event places keep their larger discs. Added a disc test.
+
+- Request: make the blue tile outlines and IDs transparent, with separate opacities.
+- Themes gained `opacity.tile_outlines` (0.25) and `opacity.tile_ids` (0.5), which replace the alpha of `colors.debug`.
+
 - Request: draw a muted grid of major longitude/latitude lines with configurable density and opacity, and nothing where a tile is missing.
 - The new `sculptor::grid` draws 1-pixel lines over the whole world, above all terrain, in the `muted` color. The new `layout.map.grid` in `config.json` sets `step_degrees` (10, must divide 90) and `opacity` (0.25). Added grid and validation tests.
 

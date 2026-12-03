@@ -22,6 +22,8 @@
   "opacity": {
     "tubes": 0.5,
     "labels": 0.5,
-    "places": 0.5
+    "places": 0.5,
+    "tile_outlines": 0.25,
+    "tile_ids": 0.5
   }
 }

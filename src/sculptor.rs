@@ -165,6 +165,7 @@ pub(crate) fn build(
                     // Where names collide, prefer the place with more events.
                     rank: if selected { 0 } else { event_ranks - events },
                     anchor: Anchor::TopLeft,
+                    dot: None,
                 },
                 config,
                 if selected { color } else { colors.ink.linear },
@@ -190,17 +191,38 @@ pub(crate) fn build(
                 LabelKind::Place => colors.muted.linear,
                 LabelKind::Water => colors.water_label.linear,
             };
-            items.push(Item::Text(floor_text(
+            let color = [red, green, blue, opacity.labels];
+            let rank = event_ranks + 1 + label.rank;
+            let mut name = floor_text(
                 &label.name,
                 projection.project(latitude, longitude)
                     + Vec3::Y * (elevation as f32 * elevation_scale),
                 MapLabel {
-                    rank: event_ranks + 1 + label.rank,
+                    rank,
                     anchor: Anchor::Center,
+                    dot: None,
                 },
                 config,
-                [red, green, blue, opacity.labels],
-            )));
+                color,
+            );
+            // Mark the exact position of cities, with the name to the right.
+            if label.kind == LabelKind::Place {
+                let dot = Dot {
+                    transform: Transform {
+                        scale: Vec3::ONE,
+                        ..name.transform
+                    },
+                    radius: CITY_DOT_RADIUS_PX,
+                    color,
+                };
+                name.label = Some(MapLabel {
+                    rank,
+                    anchor: Anchor::Left,
+                    dot: Some(dot),
+                });
+                name.transform.offset.x = CITY_DOT_RADIUS_PX + layout.text.label_gap;
+            }
+            items.push(Item::Text(name));
         }
         Some(projection)
     } else {
@@ -663,7 +685,8 @@ fn outline_tile(
     config: &Config<'_>,
 ) {
     let settings = config.settings;
-    let color = settings.theme.colors.debug.linear;
+    let opacity = &settings.theme.opacity;
+    let [red, green, blue, _] = settings.theme.colors.debug.linear;
     let [west, south, east, north] = id.bounds();
     let corners = [(north, west), (north, east), (south, east), (south, west)]
         .map(|(latitude, longitude)| projection.project(latitude, longitude) + height);
@@ -673,7 +696,7 @@ fn outline_tile(
             end: corners[(index + 1) % corners.len()],
             lifts: [0.0; 2],
             radius: settings.layout.line_width * 0.5,
-            color,
+            color: [red, green, blue, opacity.tile_outlines],
         }));
     }
 
@@ -690,12 +713,13 @@ fn outline_tile(
         },
         None,
         config,
-        color,
+        [red, green, blue, opacity.tile_ids],
         None,
     );
 }
 
 const GRID_WIDTH_PX: f32 = 1.0;
+const CITY_DOT_RADIUS_PX: f32 = 2.0;
 const TILE_LABEL_INSET_PX: f32 = 4.0;
 const MIN_TIME_SPAN: f64 = 1.0;
 const METERS_PER_DEGREE: f64 = 111_195.0;
@@ -975,6 +999,65 @@ mod tests {
     }
 
     #[test]
+    fn only_cities_have_dots() {
+        let settings = config::load(config::Kind::Dark).unwrap();
+        let composition = Composition {
+            title: String::new(),
+            strand: Vec::new(),
+            places: Vec::new(),
+        };
+        let mut tile = fixture(
+            &[[[-180.0, -90.0, 0.0], [180.0, -90.0, 0.0], [0.0, 270.0, 0.0]]],
+            &[],
+        );
+        tile.labels = [("City", LabelKind::Place), ("Sea", LabelKind::Water)]
+            .map(|(name, kind)| Label {
+                name: name.into(),
+                kind,
+                rank: 1,
+                position: [20.0, 40.0, 0.0],
+            })
+            .into();
+        let output = build(
+            &mut MeshCache::new(),
+            &composition,
+            Some(&[tile]),
+            &Config {
+                settings: &settings,
+                font: FontId(0),
+                viewport: Vec2::new(800.0, 600.0),
+                timeline_offset: 0.0,
+                debug: Debug::Hidden,
+                gaps: &[],
+            },
+        )
+        .unwrap();
+        let labels: Vec<_> = output
+            .scene
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Text(text) => Some((text, text.label?)),
+                _ => None,
+            })
+            .collect();
+        let [(city, city_label), (sea, sea_label)] = labels[..] else {
+            panic!("expected two names")
+        };
+
+        // The dot marks the city itself; its name starts beyond the dot's edge.
+        let dot = city_label.dot.unwrap();
+        assert_eq!(dot.transform.translation, city.transform.translation);
+        assert_eq!(dot.transform.offset, Vec2::ZERO);
+        assert!(city_label.anchor == Anchor::Left);
+        assert!(city.transform.offset.x > dot.radius);
+
+        assert!(sea_label.dot.is_none());
+        assert!(sea_label.anchor == Anchor::Center);
+        assert_eq!(sea.transform.offset, Vec2::ZERO);
+    }
+
+    #[test]
     fn grid_covers_world_without_tiles() {
         let mut settings = config::load(config::Kind::Dark).unwrap();
         settings.layout.map.grid.step_degrees = 30;
@@ -1071,12 +1154,13 @@ mod tests {
             };
             assert_eq!(edge.end, next.start);
             assert!(edge.start.y > peak);
-            assert_eq!(edge.color, settings.theme.colors.debug.linear);
+            assert_eq!(edge.color[3], settings.theme.opacity.tile_outlines);
         }
         let (Item::Tube(north), Item::Text(label)) = (&extra[0], &extra[4]) else {
             panic!("expected a tile label")
         };
         assert_eq!(label.spec.content, "2/1/1");
+        assert_eq!(label.color[3], settings.theme.opacity.tile_ids);
         assert_eq!(label.transform.translation, north.start);
         assert!(north.start.x < north.end.x);
         assert!(label.background.is_none());

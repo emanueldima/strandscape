@@ -120,7 +120,7 @@ Colors use sRGB `#RRGGBB` or `#RRGGBBAA` notation.
 `layout.map.terrain` sets how land is lit: `slope_exaggeration` lights slopes as if that many times steeper
 (1 is real), and `shading_strength` (0–1) sets how much light and shadow change the colors. Theme `colors.land`, `colors.foothill`, `colors.highland`, and `colors.peak`
 set the elevation palette.
-Theme `colors.water_label` colors sea and lake names. Theme `opacity.labels` sets the opacity of names other than event places.
+Theme `colors.water_label` colors sea and lake names. Theme `opacity.labels` sets the opacity of names other than event places, and of the small discs marking named cities.
 `layout.map.grid` sets the longitude/latitude lines: `step_degrees` is their spacing, a divisor of 90 (smaller is denser),
 and `opacity` (0–1) their strength; 0 hides them.
 Theme `opacity.places` sets disc opacity. `layout.map.marker_size` and `layout.text.label_gap` set the disc diameter
@@ -272,7 +272,7 @@ cargo test tiles::tests::fetches_live_tile -- --ignored --nocapture
 
 The `DEBUG` constant in `web/app.js` shows or hides the top-right debug overlay
 and blue outlines with XYZ IDs for all active tiles; reload after changing it. Outlines are flat, just above the
-highest terrain; theme `colors.debug` sets their color. The polygon count covers every
+highest terrain; theme `colors.debug` sets their color, and `opacity.tile_outlines` and `opacity.tile_ids` their opacity. The polygon count covers every
 triangle submitted by the last draw, except text glyphs. The renderer skips meshes
 whose bounding boxes lie outside the view; partly visible tiles are drawn whole.
 
