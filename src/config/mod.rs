@@ -35,8 +35,11 @@ pub(crate) struct Map {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Terrain {
-    pub(crate) shading_scale: f32,
-    pub(crate) shading: f32,
+    // Light slopes as if this many times steeper; true ones (1.0) are too gentle to see on a
+    // world map. Lower values soften mountains. Drawn heights stay true.
+    pub(crate) slope_exaggeration: f32,
+    // How much light and shadow change the land colors, from 0 (not at all) to 1.
+    pub(crate) shading_strength: f32,
 }
 
 #[derive(Deserialize)]
@@ -109,8 +112,8 @@ fn parse(json: &str, kind: Kind) -> Result<Config, ConfigError> {
         ("map.min_margin", layout.map.min_margin),
         ("map.marker_size", f64::from(layout.map.marker_size)),
         (
-            "map.terrain.shading_scale",
-            f64::from(layout.map.terrain.shading_scale),
+            "map.terrain.slope_exaggeration",
+            f64::from(layout.map.terrain.slope_exaggeration),
         ),
         ("events.radius", f64::from(layout.events.radius)),
         ("text.size", f64::from(layout.text.size)),
@@ -146,9 +149,10 @@ fn parse(json: &str, kind: Kind) -> Result<Config, ConfigError> {
     if layout.timeline.label_limit == 0 {
         return Err(ConfigError::Layout("timeline.label_limit"));
     }
-    if !layout.map.terrain.shading.is_finite() || !(0.0..=1.0).contains(&layout.map.terrain.shading)
+    if !layout.map.terrain.shading_strength.is_finite()
+        || !(0.0..=1.0).contains(&layout.map.terrain.shading_strength)
     {
-        return Err(ConfigError::Layout("map.terrain.shading"));
+        return Err(ConfigError::Layout("map.terrain.shading_strength"));
     }
     if !layout.field_of_view.is_finite()
         || layout.field_of_view <= 0.0
@@ -213,8 +217,8 @@ mod tests {
             ));
         }
         for (field, value) in [
-            ("shading_scale", serde_json::json!(0)),
-            ("shading", serde_json::json!(1.1)),
+            ("slope_exaggeration", serde_json::json!(0)),
+            ("shading_strength", serde_json::json!(1.1)),
         ] {
             let mut file = original.clone();
             file["layout"]["map"]["terrain"][field] = value;

@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-03
+
+- Request: make the shading exaggeration tweakable, with clear names, in `config.json`.
+- In `layout.map.terrain`, `slope_exaggeration` (57) replaces `shading_scale`. It is a multiple of the real slope instead of world units per meter, so it no longer depends on the map's size. `shading` became `shading_strength`. The shaded-color test sets both values itself, so tuning the configuration cannot break it.
+
 ## 2026-12-02
 
 - Request: smooth the pixelated terrain shading (Gouraud).

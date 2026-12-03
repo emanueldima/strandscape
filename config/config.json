@@ -11,8 +11,8 @@
       "min_margin": 1.0,
       "marker_size": 8.0,
       "terrain": {
-        "shading_scale": 0.00002,
-        "shading": 0.35
+        "slope_exaggeration": 57.0,
+        "shading_strength": 0.35
       }
     },
     "events": {

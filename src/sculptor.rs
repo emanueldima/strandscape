@@ -477,8 +477,7 @@ impl TileMeshes {
         let projection = Projection::world(settings);
         let elevation_scale = projection.elevation_scale();
         let water_offset = projection.water_offset(tile.id);
-        // Shade from exaggerated relief; true slopes are too gentle to see.
-        let steepness = layout.map.terrain.shading_scale / projection.scale as f32;
+        let steepness = layout.map.terrain.slope_exaggeration / METERS_PER_DEGREE as f32;
         let light = Vec3::new(-1.0, 2.0, -1.0).normalize();
         let mut peak = 0.0_f32;
         let mut land = Vec::new();
@@ -507,7 +506,7 @@ impl TileMeshes {
                         let [east, north] = tile.terrain.slopes[i as usize];
                         let normal =
                             Vec3::new(-east * steepness, 1.0, north * steepness).normalize();
-                        1.0 + layout.map.terrain.shading
+                        1.0 + layout.map.terrain.shading_strength
                             * (normal.dot(light) / light.y - 1.0).clamp(-1.0, 1.0)
                     })
                 } else {
@@ -820,7 +819,10 @@ mod tests {
 
     #[test]
     fn terrain_keeps_shaded_colors() {
-        let settings = config::load(config::Kind::Dark).unwrap();
+        let mut settings = config::load(config::Kind::Dark).unwrap();
+        // The expected colors were captured with these values, whatever the map uses now.
+        settings.layout.map.terrain.slope_exaggeration = 57.186;
+        settings.layout.map.terrain.shading_strength = 0.35;
         // Slopes facing away from and toward the light, with 3,000 m of relief per degree.
         let tile = fixture(
             &[
@@ -835,7 +837,6 @@ mod tests {
             .iter()
             .map(|face| face[0].color)
             .collect();
-        // Captured while terrain was still drawn at the shading scale.
         for (color, expected) in colors.iter().zip([
             [0.0587504, 0.1338993, 0.06946056, 1.0],
             [0.20060438, 0.14682408, 0.10816943, 1.0],
@@ -1020,8 +1021,8 @@ mod tests {
     fn terrain_uses_vertex_colors() {
         for kind in [config::Kind::Light, config::Kind::Dark] {
             let mut settings = config::load(kind).unwrap();
-            let shading = settings.layout.map.terrain.shading;
-            settings.layout.map.terrain.shading = 0.0;
+            let shading = settings.layout.map.terrain.shading_strength;
+            settings.layout.map.terrain.shading_strength = 0.0;
             let land = settings.theme.colors.land.linear;
             let foothill = settings.theme.colors.foothill.linear;
             let highland = settings.theme.colors.highland.linear;
@@ -1113,7 +1114,7 @@ mod tests {
                     .all(|vertex| vertex.color == settings.theme.colors.water.linear)
             );
 
-            settings.layout.map.terrain.shading = shading;
+            settings.layout.map.terrain.shading_strength = shading;
             let lit = build_scene(&settings);
             let lit_fills: Vec<_> = lit
                 .scene
