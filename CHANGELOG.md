@@ -2,6 +2,12 @@
 
 ## 2026-12-03
 
+- Request: keep the map point under the mouse fixed while zooming again; the view zoomed from its center.
+- Two causes, each with a failing-then-passing test. `Scene::zoom_at` found no anchor where no tile was drawn, which is common since tiles are no longer preloaded; it now uses sea level there. `Mesh::hit` rejected the tiny triangles of tiles from about zoom 7 as parallel to the ray; it now rejects only truly parallel ones. Zooming with the mouse above the horizon stays centered.
+
+- Request: make slope exaggeration depend on the zoom level, interpolated between two configured values.
+- `layout.map.terrain.slope_exaggeration` is now `{ min_zoom, max_zoom }` (30 and 5) instead of one number. `TileMeshes::build` interpolates linearly by the tile's zoom, so brightness can step slightly where tiles of different zooms meet. `MIN_ZOOM` and `MAX_ZOOM` moved from `app` to `sculptor` as `pub(crate)`. Added interpolation and validation tests.
+
 - Request: use the new `light-flat` theme, which failed to load, and never need code changes for configuration.
 - `config/` moved to `web/config/` and is no longer compiled in. `web/app.js` downloads `config.json` and the two themes it names, and passes them as one JSON text through `WebApp::create` and `App::create` to `config::load(json, kind)`, which validates both themes. A page reload now applies any change. `App` keeps the text to switch themes. `theme::load`, its list of themes, and `ThemeError::Missing` are gone. `light-flat` is the default light theme.
 - Tests use the new `config::fixture` with fixed settings, so tuning cannot break them; one test validates the real files.

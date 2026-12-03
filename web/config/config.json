@@ -1,7 +1,7 @@
 {
   "default_themes": {
     "dark": "dark",
-    "light": "light-flat"
+    "light": "light"
   },
   "layout": {
     "map": {
@@ -11,8 +11,15 @@
       "min_margin": 1.0,
       "marker_size": 8.0,
       "terrain": {
-        "slope_exaggeration": 10.0,
-        "light": [-1.0, 1.0, 2.0],
+        "slope_exaggeration": {
+          "min_zoom": 30.0,
+          "max_zoom": 5.0
+        },
+        "light": [
+          -1.0,
+          1.0,
+          2.0
+        ],
         "ambient": 0.65
       },
       "grid": {

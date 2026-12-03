@@ -141,22 +141,25 @@ impl Scene {
             return;
         };
 
+        let visible = |distance: f32| {
+            let anchor = ray.origin + ray.direction * distance;
+            let clip = projection * anchor.extend(1.0);
+            (clip.is_finite() && clip.w > 0.0 && clip.z >= 0.0 && clip.z <= clip.w)
+                .then_some((distance, anchor))
+        };
+
         // Anchor to visible terrain or water, ignoring events, labels, and the HUD.
+        // Where no tile is drawn, use sea level, at height zero.
         let anchor = self
             .items
             .iter()
-            .filter_map(|item| {
-                let distance = match item {
-                    Item::Mesh(mesh) => mesh.hit(&ray)?,
-                    Item::Plane(_) => item.hit(&ray, Space::World)?,
-                    _ => return None,
-                };
-                let anchor = ray.origin + ray.direction * distance;
-                let clip = projection * anchor.extend(1.0);
-                (clip.is_finite() && clip.w > 0.0 && clip.z >= 0.0 && clip.z <= clip.w)
-                    .then_some((distance, anchor))
+            .filter_map(|item| match item {
+                Item::Mesh(mesh) => visible(mesh.hit(&ray)?),
+                Item::Plane(_) => visible(item.hit(&ray, Space::World)?),
+                _ => None,
             })
-            .min_by(|a, b| a.0.total_cmp(&b.0));
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .or_else(|| visible(-ray.origin.y / ray.direction.y));
         match anchor {
             Some((_, anchor)) => self.camera.zoom_at(scroll, anchor),
             None => self.camera.zoom(scroll),
@@ -333,7 +336,8 @@ impl Mesh {
                 let other = c - a;
                 let cross = ray.direction.cross(other);
                 let determinant = edge.dot(cross);
-                if determinant.abs() <= f32::EPSILON {
+                // Only a parallel ray gives zero; tiny faces of deep zooms come close.
+                if determinant == 0.0 {
                     return None;
                 }
                 let offset = ray.origin - a;
@@ -762,6 +766,29 @@ mod tests {
             ));
         }
         check_map_zoom(items, 0.8, 0.04);
+    }
+
+    #[test]
+    fn zoom_keeps_empty_point() {
+        // No tile is ready beneath the cursor.
+        check_map_zoom(Vec::new(), 0.0, 0.0);
+    }
+
+    #[test]
+    fn ray_hits_tiny_triangles() {
+        // About the size of a terrain face at zoom 10, seen from the closest view.
+        let size = 0.00004;
+        let distance = 0.02;
+        let corners = [Vec3::ZERO, Vec3::X * size, Vec3::NEG_Z * size];
+        let mesh = Mesh::new(vec![corners.map(|position| MeshVertex {
+            position,
+            color: [1.0; 4],
+        })]);
+        let hit = mesh.hit(&Ray {
+            origin: Vec3::new(size * 0.25, distance, -size * 0.25),
+            direction: Vec3::NEG_Y,
+        });
+        assert!(hit.is_some_and(|hit| (hit - distance).abs() < 1e-6));
     }
 
     #[test]

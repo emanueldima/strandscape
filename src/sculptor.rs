@@ -497,7 +497,12 @@ impl TileMeshes {
         let elevation_scale = projection.elevation_scale();
         let water_offset = projection.water_offset(tile.id);
         let style = &layout.map.terrain;
-        let steepness = style.slope_exaggeration / METERS_PER_DEGREE as f32;
+        // Coarse tiles have gentler slopes, so each zoom has its own exaggeration.
+        let ends = &style.slope_exaggeration;
+        let level = f32::from(tile.id.zoom.clamp(MIN_ZOOM, MAX_ZOOM) - MIN_ZOOM)
+            / f32::from(MAX_ZOOM - MIN_ZOOM);
+        let exaggeration = ends.min_zoom + (ends.max_zoom - ends.min_zoom) * level;
+        let steepness = exaggeration / METERS_PER_DEGREE as f32;
         let light = Vec3::from_array(style.light).normalize();
         let mut peak = 0.0_f32;
         let mut land = Vec::new();
@@ -719,6 +724,10 @@ fn outline_tile(
     );
 }
 
+// Zooms of the drawn tiles.
+pub(crate) const MIN_ZOOM: u8 = 1;
+// Place coordinates are accurate to about 1 km; finer tiles would add nothing.
+pub(crate) const MAX_ZOOM: u8 = 10;
 const GRID_WIDTH_PX: f32 = 1.0;
 const CITY_DOT_RADIUS_PX: f32 = 2.0;
 const TILE_LABEL_INSET_PX: f32 = 4.0;
@@ -866,7 +875,10 @@ mod tests {
         let mut settings = config::fixture(config::Kind::Dark);
         // The expected colors were captured with these values, whatever the map uses now.
         settings.layout.map.terrain = config::Terrain {
-            slope_exaggeration: 57.186,
+            slope_exaggeration: config::SlopeExaggeration {
+                min_zoom: 57.186,
+                max_zoom: 57.186,
+            },
             light: [-1.0, 1.0, 2.0],
             ambient: 0.65,
         };
@@ -898,6 +910,29 @@ mod tests {
         let rise = face[1].y - face[0].y;
         let degree = face[0].distance(Vec3::new(face[2].x, face[0].y, face[2].z));
         assert!((rise / degree - 3.0 / 111.195).abs() < 1e-4);
+    }
+
+    #[test]
+    fn zoom_sets_exaggeration() {
+        let mut settings = config::fixture(config::Kind::Dark);
+        // A slope facing away from the light, darker the more it is exaggerated.
+        let mut tile = fixture(
+            &[[[0.0, 0.0, 0.0], [1.0, 0.0, -1000.0], [0.0, 1.0, 1000.0]]],
+            &[],
+        );
+        let mut green = |zoom, min_zoom, max_zoom| {
+            tile.id.zoom = zoom;
+            settings.layout.map.terrain.slope_exaggeration =
+                config::SlopeExaggeration { min_zoom, max_zoom };
+            TileMeshes::build(&tile, &settings).meshes[0].triangles[0][0].color[1]
+        };
+
+        // From 28 at zoom 1 to 10 at zoom 10, each zoom takes off 2.
+        for (zoom, expected) in [(MIN_ZOOM, 28.0), (4, 22.0), (MAX_ZOOM, 10.0)] {
+            let difference = green(zoom, 28.0, 10.0) - green(zoom, expected, expected);
+            assert!(difference.abs() < 1e-6, "zoom {zoom}");
+        }
+        assert!(green(MIN_ZOOM, 28.0, 10.0) < green(MAX_ZOOM, 28.0, 10.0));
     }
 
     #[test]

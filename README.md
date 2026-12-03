@@ -118,7 +118,7 @@ the same directory, without `.json`. The supplied themes are `dark.json`,
 `light.json`, and `light-flat.json` (one land color at all heights); each declares its `kind`, palette, and opacity.
 Colors use sRGB `#RRGGBB` or `#RRGGBBAA` notation.
 `layout.map.terrain` sets how land is lit: `slope_exaggeration` lights slopes as if that many times steeper
-(1 is real), and `light` points toward the light as `[east, north, up]`. Land brightness is `ambient + (1 − ambient) × max(0, normal · light)`:
+(1 is real), with `min_zoom` for the coarsest tiles (zoom 1), `max_zoom` for the finest (zoom 10), and linear steps between them. `light` points toward the light as `[east, north, up]`. Land brightness is `ambient + (1 − ambient) × max(0, normal · light)`:
 `ambient` (0–1) in full shadow, up to 1 facing the light. Lower values deepen shadows and slightly darken flat land. Theme `colors.land`, `colors.foothill`, `colors.highland`, and `colors.peak`
 set the elevation palette.
 Theme `colors.water_label` colors sea and lake names. Theme `opacity.labels` sets the opacity of names other than event places, and of the small discs marking named cities.

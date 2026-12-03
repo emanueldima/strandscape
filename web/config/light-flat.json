@@ -23,7 +23,7 @@
     "tubes": 0.5,
     "labels": 0.9,
     "places": 0.5,
-    "tile_outlines": 0.25,
+    "tile_outlines": 0.1,
     "tile_ids": 0.5
   }
 }

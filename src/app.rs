@@ -4,7 +4,7 @@ use {
         events::{self, Dataset},
         geography,
         render::{RenderError, Renderer},
-        sculptor::{self, Target as Subject},
+        sculptor::{self, MAX_ZOOM, MIN_ZOOM, Target as Subject},
         text::{FontError, FontId},
         tile_selection::{self, SelectError, TileDetail},
         tiles::TileInfo,
@@ -532,9 +532,6 @@ fn cover(
         .collect()
 }
 
-const MIN_ZOOM: u8 = 1;
-// Place coordinates are accurate to about 1 km; finer tiles would add nothing.
-const MAX_ZOOM: u8 = 10;
 const PREVIEW_LEVELS: u8 = 2;
 // Draw ready tiles in place of a missing one up to this many levels coarser.
 const FINER_LEVELS: u8 = 3;

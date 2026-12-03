@@ -38,11 +38,19 @@ pub(crate) struct Map {
 pub(crate) struct Terrain {
     // Light slopes as if this many times steeper; true ones (1.0) are too gentle to see on a
     // world map. Lower values soften mountains. Drawn heights stay true.
-    pub(crate) slope_exaggeration: f32,
+    pub(crate) slope_exaggeration: SlopeExaggeration,
     // Points toward the light: east, north, up. Only its direction matters.
     pub(crate) light: [f32; 3],
     // Brightness of land in full shadow, from 0 to 1; land facing the light has 1.
     pub(crate) ambient: f32,
+}
+
+// Values for the coarsest and finest tiles; zooms between them are interpolated.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SlopeExaggeration {
+    pub(crate) min_zoom: f32,
+    pub(crate) max_zoom: f32,
 }
 
 // Longitude/latitude lines over the map.
@@ -106,8 +114,12 @@ pub(crate) fn load(json: &str, kind: Kind) -> Result<Config, ConfigError> {
         ("map.min_margin", layout.map.min_margin),
         ("map.marker_size", f64::from(layout.map.marker_size)),
         (
-            "map.terrain.slope_exaggeration",
-            f64::from(layout.map.terrain.slope_exaggeration),
+            "map.terrain.slope_exaggeration.min_zoom",
+            f64::from(layout.map.terrain.slope_exaggeration.min_zoom),
+        ),
+        (
+            "map.terrain.slope_exaggeration.max_zoom",
+            f64::from(layout.map.terrain.slope_exaggeration.max_zoom),
         ),
         ("events.radius", f64::from(layout.events.radius)),
         ("text.size", f64::from(layout.text.size)),
@@ -278,7 +290,16 @@ mod tests {
             ));
         }
         for (section, field, value) in [
-            ("terrain", "slope_exaggeration", serde_json::json!(0)),
+            (
+                "terrain",
+                "slope_exaggeration",
+                serde_json::json!({ "min_zoom": 0, "max_zoom": 10 }),
+            ),
+            (
+                "terrain",
+                "slope_exaggeration",
+                serde_json::json!({ "min_zoom": 10, "max_zoom": 0 }),
+            ),
             ("terrain", "light", serde_json::json!([-1, 1, 0])),
             ("terrain", "ambient", serde_json::json!(1.1)),
             ("grid", "step_degrees", serde_json::json!(0)),

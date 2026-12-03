@@ -7,7 +7,7 @@
       "min_margin": 1.0,
       "marker_size": 8.0,
       "terrain": {
-        "slope_exaggeration": 10.0,
+        "slope_exaggeration": { "min_zoom": 10.0, "max_zoom": 10.0 },
         "light": [
           -1.0,
           1.0,
