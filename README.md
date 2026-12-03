@@ -24,7 +24,7 @@ Information from multiple sources can be explored together, with its origins pre
 | Module | Responsibility |
 | --- | --- |
 | `app` | Own application state and input; coordinate event composition, map preparation, and scene rebuilds. |
-| `config` | Load shared layout settings and named dark/light themes from bundled JSON. |
+| `config` | Validate the layout and theme JSON passed by the page; pick the dark or light theme. |
 | `config::theme` | Validate theme types, colors, and opacity; convert sRGB hex to linear RGB. |
 | `events` | Parse and validate event data. |
 | `geography` | Expose each tile’s terrain and water meshes for scene construction; pack tiles as bytes and load them through the tile workers. |
@@ -40,7 +40,7 @@ Information from multiple sources can be explored together, with its origins pre
 | `render::text` | Maintain the glyph atlas and draw text. |
 | `render::labels` | Choose the map labels to show without overlaps or repeated names. |
 | `web` | Adapt browser values to the application through a thin Wasm bridge; export the worker-side `TileWorker`. |
-| `web/app.js` | Download fonts, start the tile workers, forward browser theme preference and input, and schedule redraws. |
+| `web/app.js` | Download fonts and configuration, start the tile workers, forward browser theme preference and input, and schedule redraws. |
 | `web/tile-worker.js` | Fetch, decode, and mesh tiles off the main thread, replying with transferred bytes. |
 
 The example embeds `data/einstein.json`. Scene construction and rendering are separate calls:
@@ -48,7 +48,7 @@ The example embeds `data/einstein.json`. Scene construction and rendering are se
 ```text
 web/app.js
 ├── WebApp::create(...) → app::App::create(...)
-│   ├── config::load(browser preference) → layout + named theme
+│   ├── config::load(configuration JSON, browser preference) → layout + theme
 │   ├── events::Dataset::parse(json) → Dataset
 │   ├── composer::build(dataset, selected) → event composition
 │   └── sculptor::build(composition, no tiles, config) → scene + selection bindings
@@ -75,7 +75,7 @@ Places outside the drawn tiles stand at sea level. Composer has no geography,
 layout, font, viewport, or scene dependency.
 
 The current experiment uses one map with a chronological polyline above it.
-Each active tile supplies terrain and water polygons. Terrain relief uses the same scale as the map, without exaggeration. Its subtle northwest lighting is computed from exaggerated slopes, so relief stays readable.
+Each active tile supplies terrain and water polygons. Terrain relief uses the same scale as the map, without exaggeration. Its subtle lighting, from the northwest by default, is computed from exaggerated slopes, so relief stays readable.
 Per-vertex colors blend through green, muted yellow, brown, and gray-white, with evenly spaced stops from 500–4,000 m, interpolated by the shader.
 Water polygons, place markers, and stem feet follow the same surface;
 event heights continue to encode time independently of terrain.
@@ -112,13 +112,14 @@ Historical geography is deferred.
 
 ## Configuration
 
-`config/config.json` holds shared map, event, text, and timeline dimensions.
+`web/config/config.json` holds shared map, event, text, and timeline dimensions.
 Its `default_themes.dark` and `default_themes.light` values name theme files in
-the same directory, without `.json`. The supplied themes are `config/dark.json`
-and `config/light.json`; each declares its `kind`, palette, and opacity.
+the same directory, without `.json`. The supplied themes are `dark.json`,
+`light.json`, and `light-flat.json` (one land color at all heights); each declares its `kind`, palette, and opacity.
 Colors use sRGB `#RRGGBB` or `#RRGGBBAA` notation.
 `layout.map.terrain` sets how land is lit: `slope_exaggeration` lights slopes as if that many times steeper
-(1 is real), and `shading_strength` (0–1) sets how much light and shadow change the colors. Theme `colors.land`, `colors.foothill`, `colors.highland`, and `colors.peak`
+(1 is real), and `light` points toward the light as `[east, north, up]`. Land brightness is `ambient + (1 − ambient) × max(0, normal · light)`:
+`ambient` (0–1) in full shadow, up to 1 facing the light. Lower values deepen shadows and slightly darken flat land. Theme `colors.land`, `colors.foothill`, `colors.highland`, and `colors.peak`
 set the elevation palette.
 Theme `colors.water_label` colors sea and lake names. Theme `opacity.labels` sets the opacity of names other than event places, and of the small discs marking named cities.
 `layout.map.grid` sets the longitude/latitude lines: `step_degrees` is their spacing, a divisor of 90 (smaller is denser),
@@ -133,10 +134,9 @@ Event dots use `colors.event`; selected dots and their timeline label use
 The browser's preferred color scheme selects the corresponding default theme.
 Preference changes update the scene, canvas background, and page colors while
 preserving the camera, selected event, and timeline offset.
-JavaScript forwards only `dark` or `light`; Rust loads and validates configuration.
-The configuration and two themes are embedded with explicit `include_str!` entries.
-Edits require `make web` followed by a page reload; adding a theme also requires
-an entry in `src/config/theme.rs`. Numerical safeguards and depth offsets stay in Rust.
+`web/app.js` downloads `config.json` and the two themes it names; Rust validates them all at startup.
+Adding or editing a file needs only a page reload. Tests use the fixed `src/config/fixture.json`,
+plus one that validates every file in `web/config/`. Numerical safeguards and depth offsets stay in Rust.
 
 ## Development
 

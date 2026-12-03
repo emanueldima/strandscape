@@ -1,7 +1,7 @@
 {
   "default_themes": {
     "dark": "dark",
-    "light": "light"
+    "light": "light-flat"
   },
   "layout": {
     "map": {
@@ -12,7 +12,8 @@
       "marker_size": 8.0,
       "terrain": {
         "slope_exaggeration": 10.0,
-        "shading_strength": 0.35
+        "light": [-1.0, 1.0, 2.0],
+        "ambient": 0.65
       },
       "grid": {
         "step_degrees": 10,

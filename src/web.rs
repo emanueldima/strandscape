@@ -14,10 +14,13 @@ pub struct WebApp(App);
 
 #[wasm_bindgen]
 impl WebApp {
+    // JavaScript passes plain values, not structs.
+    #[allow(clippy::too_many_arguments)]
     pub async fn create(
         canvas: HtmlCanvasElement,
         workers: Vec<Worker>,
         font_bytes: Vec<u8>,
+        config_json: String,
         width: u32,
         height: u32,
         scale_factor: f64,
@@ -27,6 +30,7 @@ impl WebApp {
             Target::from(canvas),
             workers,
             font_bytes,
+            config_json,
             Viewport {
                 width,
                 height,

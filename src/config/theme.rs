@@ -56,44 +56,36 @@ pub(crate) struct Opacity {
 
 #[derive(Debug, Error)]
 pub(crate) enum ThemeError {
-    #[error("Invalid theme: {0}")]
-    Json(#[from] serde_json::Error),
     #[error("Unknown theme preference: {0}; expected dark or light")]
     Kind(String),
-    #[error("Unknown theme name: {0}")]
-    Missing(String),
-    #[error("Theme {0} does not match the requested dark/light kind")]
-    WrongKind(String),
+    #[error("The theme chosen for {0:?} mode has the other kind")]
+    WrongKind(Kind),
     #[error("Invalid theme color: {0}; expected #RRGGBB or #RRGGBBAA")]
     Color(String),
     #[error("Invalid theme opacity: {0}; expected a value from 0 to 1")]
     Opacity(&'static str),
 }
 
-pub(super) fn load(name: &str, kind: Kind) -> Result<Theme, ThemeError> {
-    let (_, json) = THEMES
-        .iter()
-        .find(|(filename, _)| *filename == name)
-        .ok_or_else(|| ThemeError::Missing(name.into()))?;
-    let theme: Theme = serde_json::from_str(json)?;
-    if theme.kind != kind {
-        return Err(ThemeError::WrongKind(name.into()));
-    }
-    for (name, value) in [
-        ("tubes", theme.opacity.tubes),
-        ("labels", theme.opacity.labels),
-        ("places", theme.opacity.places),
-        ("tile_outlines", theme.opacity.tile_outlines),
-        ("tile_ids", theme.opacity.tile_ids),
-    ] {
-        if !value.is_finite() || !(0.0..=1.0).contains(&value) {
-            return Err(ThemeError::Opacity(name));
-        }
-    }
-    Ok(theme)
-}
-
 impl Theme {
+    // Reject a theme made for the other kind, or with invalid opacity.
+    pub(super) fn check(&self, kind: Kind) -> Result<(), ThemeError> {
+        if self.kind != kind {
+            return Err(ThemeError::WrongKind(kind));
+        }
+        for (name, value) in [
+            ("tubes", self.opacity.tubes),
+            ("labels", self.opacity.labels),
+            ("places", self.opacity.places),
+            ("tile_outlines", self.opacity.tile_outlines),
+            ("tile_ids", self.opacity.tile_ids),
+        ] {
+            if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+                return Err(ThemeError::Opacity(name));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn page_css(&self) -> String {
         let scheme = match self.kind {
             Kind::Dark => "dark",
@@ -156,11 +148,6 @@ const SRGB_LINEAR_SCALE: f32 = 12.92;
 const SRGB_OFFSET: f32 = 0.055;
 const SRGB_SCALE: f32 = 1.055;
 const SRGB_EXPONENT: f32 = 2.4;
-
-const THEMES: &[(&str, &str)] = &[
-    ("dark", include_str!("../../config/dark.json")),
-    ("light", include_str!("../../config/light.json")),
-];
 
 #[cfg(test)]
 mod tests {

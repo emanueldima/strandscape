@@ -1,0 +1,109 @@
+{
+  "layout": {
+    "map": {
+      "width": 14.0,
+      "depth": 8.0,
+      "margin": 0.1,
+      "min_margin": 1.0,
+      "marker_size": 8.0,
+      "terrain": {
+        "slope_exaggeration": 10.0,
+        "light": [
+          -1.0,
+          1.0,
+          2.0
+        ],
+        "ambient": 0.65
+      },
+      "grid": {
+        "step_degrees": 10,
+        "opacity": 0.25
+      }
+    },
+    "events": {
+      "height_base": 0.7,
+      "height_span": 0.9,
+      "radius": 4.0
+    },
+    "text": {
+      "size": 20.0,
+      "scale": 0.6,
+      "label_gap": 2.0
+    },
+    "timeline": {
+      "margin": 24.0,
+      "line_height": 28.0,
+      "dot_radius": 4.0,
+      "min_gap": 24.0,
+      "height": 224.0,
+      "label_size": 12.0,
+      "label_limit": 28,
+      "label_room": 160.0,
+      "line_width": 2.0,
+      "label_angle": 45.0
+    },
+    "line_width": 2.0,
+    "selected_scale": 1.5,
+    "field_of_view": 45.0
+  },
+  "themes": {
+    "dark": {
+      "kind": "dark",
+      "colors": {
+        "background": "#1d2a33",
+        "page": "#101a22",
+        "status": "#eee0bf",
+        "panel": "#355965",
+        "water": "#355965",
+        "water_label": "#9cc8dc",
+        "ink": "#f5ecd4",
+        "muted": "#adcdd1",
+        "accent": "#ffdd95",
+        "event": "#f5ecd4",
+        "selected_event": "#ff6c6c",
+        "stem": "#426f79",
+        "land": "#45674b",
+        "foothill": "#9b905b",
+        "highland": "#876a50",
+        "peak": "#c7cecd",
+        "debug": "#4da3ff"
+      },
+      "opacity": {
+        "tubes": 0.5,
+        "labels": 0.5,
+        "places": 0.5,
+        "tile_outlines": 0.25,
+        "tile_ids": 0.5
+      }
+    },
+    "light": {
+      "kind": "light",
+      "colors": {
+        "background": "#f5f3ef",
+        "page": "#f5f3ef",
+        "status": "#202b35",
+        "panel": "#ffffff",
+        "water": "#dcecf3",
+        "water_label": "#4f7f99",
+        "ink": "#202b35",
+        "muted": "#60717b",
+        "accent": "#945209",
+        "event": "#2563eb",
+        "selected_event": "#d92727",
+        "stem": "#8c9699",
+        "land": "#c7dbad",
+        "foothill": "#e6dba3",
+        "highland": "#ac8967",
+        "peak": "#e5e7e4",
+        "debug": "#1769e0"
+      },
+      "opacity": {
+        "tubes": 0.5,
+        "labels": 0.9,
+        "places": 0.5,
+        "tile_outlines": 0.25,
+        "tile_ids": 0.5
+      }
+    }
+  }
+}

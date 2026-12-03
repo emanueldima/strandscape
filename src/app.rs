@@ -24,6 +24,8 @@ use crate::{
 pub(crate) use crate::{render::Viewport, sculptor::Debug};
 
 pub(crate) struct App {
+    // Kept to switch themes.
+    config_json: String,
     settings: config::Config,
     dataset: Dataset,
     geography: Vec<geography::TileData>,
@@ -79,10 +81,12 @@ impl App {
         target: Target,
         workers: Vec<web_sys::Worker>,
         font_bytes: Vec<u8>,
+        config_json: String,
         viewport: Viewport,
         preference: &str,
     ) -> Result<(App, String), AppError> {
-        let settings = config::load(preference.parse().map_err(config::ConfigError::from)?)?;
+        let kind = preference.parse().map_err(config::ConfigError::from)?;
+        let settings = config::load(&config_json, kind)?;
         let page_css = settings.theme.page_css();
         let clear_color = settings.theme.colors.background.linear.map(f64::from);
         let fonts = FontSystem::new(FontConfig {
@@ -120,6 +124,7 @@ impl App {
         .await?;
         Ok((
             Self {
+                config_json,
                 settings,
                 dataset,
                 tiles: Rc::new(RefCell::new(TileStore {
@@ -148,7 +153,8 @@ impl App {
     }
 
     pub(crate) fn set_theme(&mut self, preference: &str) -> Result<String, AppError> {
-        self.settings = config::load(preference.parse().map_err(config::ConfigError::from)?)?;
+        let kind = preference.parse().map_err(config::ConfigError::from)?;
+        self.settings = config::load(&self.config_json, kind)?;
         // The next draw cuts the gaps again in the new colors.
         self.gaps.clear();
         self.mesh_cache.clear();
@@ -709,7 +715,7 @@ mod tests {
 
     #[test]
     fn revisiting_reuses_meshes() {
-        let settings = config::load(config::Kind::Light).unwrap();
+        let settings = config::fixture(config::Kind::Light);
         let data = Dataset::parse(include_bytes!("../data/einstein.json")).unwrap();
         let composition = composer::build(&data, None).unwrap();
         let base = geography();
@@ -749,7 +755,7 @@ mod tests {
     #[test]
     fn places_use_transparent_discs() {
         for kind in [config::Kind::Dark, config::Kind::Light] {
-            let settings = config::load(kind).unwrap();
+            let settings = config::fixture(kind);
             let data = Dataset::parse(include_bytes!("../data/einstein.json")).unwrap();
             let geography = geography();
             let output = build_scene(
@@ -796,7 +802,7 @@ mod tests {
 
     #[test]
     fn terrain_preserves_event_heights() {
-        let settings = config::load(config::Kind::Light).unwrap();
+        let settings = config::fixture(config::Kind::Light);
         let data = Dataset::parse(include_bytes!("../data/einstein.json")).unwrap();
         let geography = geography();
         let output = build_scene(
@@ -854,7 +860,7 @@ mod tests {
 
     #[test]
     fn light_events_are_blue() {
-        let settings = config::load(config::Kind::Light).unwrap();
+        let settings = config::fixture(config::Kind::Light);
         let data = Dataset::parse(include_bytes!("../data/einstein.json")).unwrap();
         let geography = geography();
         let selected = "einstein-miracle-year";
@@ -916,7 +922,7 @@ mod tests {
         let data = Dataset::parse(include_bytes!("../data/einstein.json")).unwrap();
         let geography = geography();
         let output = |kind| {
-            let settings = config::load(kind).unwrap();
+            let settings = config::fixture(kind);
             build_scene(
                 &mut sculptor::MeshCache::new(),
                 &composer::build(&data, Some("einstein-miracle-year")).unwrap(),
@@ -975,7 +981,7 @@ mod tests {
     fn layout_controls_scene_sizes() {
         let data = Dataset::parse(include_bytes!("../data/einstein.json")).unwrap();
         let geography = geography();
-        let mut settings = config::load(config::Kind::Light).unwrap();
+        let mut settings = config::fixture(config::Kind::Light);
         settings.layout.events.radius = 5.0;
         settings.layout.line_width = 3.0;
         settings.layout.timeline.label_size = 18.0;
@@ -1014,7 +1020,7 @@ mod tests {
 
     #[test]
     fn initial_view_fits_places() {
-        let settings = config::load(config::Kind::Dark).unwrap();
+        let settings = config::fixture(config::Kind::Dark);
         let data = Dataset::parse(include_bytes!("../data/einstein.json")).unwrap();
         let geography = geography();
         for viewport in [
@@ -1066,7 +1072,7 @@ mod tests {
 
     #[test]
     fn build_preserves_ids() {
-        let settings = config::load(config::Kind::Dark).unwrap();
+        let settings = config::fixture(config::Kind::Dark);
         let data = Dataset::parse(include_bytes!("../data/einstein.json")).unwrap();
         let geography = geography();
         let output = build_scene(
@@ -1142,7 +1148,7 @@ mod tests {
 
     #[test]
     fn place_labels_pick_their_place() {
-        let settings = config::load(config::Kind::Dark).unwrap();
+        let settings = config::fixture(config::Kind::Dark);
         let mut data = Dataset::parse(include_bytes!("../data/einstein.json")).unwrap();
         let geography = geography();
         data.events
@@ -1225,7 +1231,7 @@ mod tests {
 
     #[test]
     fn timeline_labels_bind_events() {
-        let settings = config::load(config::Kind::Dark).unwrap();
+        let settings = config::fixture(config::Kind::Dark);
         let data = Dataset::parse(include_bytes!("../data/einstein.json")).unwrap();
         let geography = geography();
         for offset in [0.0, f32::MAX] {
@@ -1292,7 +1298,7 @@ mod tests {
 
     #[test]
     fn selection_highlights_both_views() {
-        let settings = config::load(config::Kind::Dark).unwrap();
+        let settings = config::fixture(config::Kind::Dark);
         let data = Dataset::parse(include_bytes!("../data/einstein.json")).unwrap();
         let geography = geography();
         let viewport = Vec2::new(800.0, 500.0);
@@ -1491,7 +1497,7 @@ mod tests {
 
     #[test]
     fn scrolling_keeps_hud_text_fixed() {
-        let settings = config::load(config::Kind::Dark).unwrap();
+        let settings = config::fixture(config::Kind::Dark);
         let data = Dataset::parse(include_bytes!("../data/einstein.json")).unwrap();
         let geography = geography();
         for viewport in [Vec2::new(320.0, 500.0), Vec2::new(600.0, 800.0)] {

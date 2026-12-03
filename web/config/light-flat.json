@@ -1,0 +1,29 @@
+{
+  "kind": "light",
+  "colors": {
+    "background": "#f5f3ef",
+    "page": "#f5f3ef",
+    "status": "#202b35",
+    "panel": "#ffffff",
+    "water": "#dcecf3",
+    "water_label": "#4f7f99",
+    "ink": "#202b35",
+    "muted": "#60717b",
+    "accent": "#945209",
+    "event": "#2563eb",
+    "selected_event": "#d92727",
+    "stem": "#8c9699",
+    "land": "#c7dbad",
+    "foothill": "#c7dbad",
+    "highland": "#c7dbad",
+    "peak": "#c7dbad",
+    "debug": "#1769e0"
+  },
+  "opacity": {
+    "tubes": 0.5,
+    "labels": 0.9,
+    "places": 0.5,
+    "tile_outlines": 0.25,
+    "tile_ids": 0.5
+  }
+}

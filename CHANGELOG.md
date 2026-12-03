@@ -2,6 +2,13 @@
 
 ## 2026-12-03
 
+- Request: use the new `light-flat` theme, which failed to load, and never need code changes for configuration.
+- `config/` moved to `web/config/` and is no longer compiled in. `web/app.js` downloads `config.json` and the two themes it names, and passes them as one JSON text through `WebApp::create` and `App::create` to `config::load(json, kind)`, which validates both themes. A page reload now applies any change. `App` keeps the text to switch themes. `theme::load`, its list of themes, and `ThemeError::Missing` are gone. `light-flat` is the default light theme.
+- Tests use the new `config::fixture` with fixed settings, so tuning cannot break them; one test validates the real files.
+
+- Request: use a simple, classic shading formula with the light vector in `config.json`.
+- `TileMeshes::build` now computes `ambient + (1 − ambient) × max(0, normal · light)` (Lambert). Land facing the light has exactly its palette color; flat land is about 3% darker on screen than before. In `layout.map.terrain`, `light` (`[east, north, up]`) and `ambient` (0.65) replace `shading_strength`. `slope_exaggeration` is now 10 instead of 57, which softens mountains. Added light-direction and validation tests.
+
 - Request: add a small gray disc for each place with a label.
 - City names now stand to the right of a 4-pixel disc at the city's exact position. `scene::MapLabel` gained an optional `dot`, which `Renderer::draw` shows only with its name, and `Anchor` gained `Left`. Waters stay centered without a disc; event places keep their larger discs. Added a disc test.
 

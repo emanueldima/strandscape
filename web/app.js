@@ -21,7 +21,7 @@ async function run() {
   }
 
   try {
-    const [response] = await Promise.all([fetch(fontUrl), init()]);
+    const [response, config] = await Promise.all([fetch(fontUrl), loadConfig(), init()]);
     if (!response.ok) throw new Error(`Font download returned HTTP ${response.status}`);
     const bytes = new Uint8Array(await response.arrayBuffer());
     let viewport = measure(canvas);
@@ -31,7 +31,7 @@ async function run() {
     // Tiles load in workers so decoding and meshing never block drawing.
     const workers = Array.from({ length: TILE_WORKERS }, () =>
       new Worker(new URL('./tile-worker.js', import.meta.url), { type: 'module' }));
-    const app = await WebApp.create(canvas, workers, bytes, ...viewport,
+    const app = await WebApp.create(canvas, workers, bytes, config, ...viewport,
       themeQuery.matches ? 'dark' : 'light');
     let previousTileIds;
     app.set_debug(DEBUG);
@@ -221,6 +221,24 @@ async function run() {
     watchScale();
   } catch (error) {
     report(error);
+  }
+}
+
+// Gather the configuration and its two themes into one JSON text; Rust validates it.
+async function loadConfig() {
+  const { default_themes: names, ...config } = await fetchConfig('config');
+  const [dark, light] = await Promise.all([fetchConfig(names.dark), fetchConfig(names.light)]);
+  return JSON.stringify({ ...config, themes: { dark, light } });
+}
+
+async function fetchConfig(name) {
+  const file = `config/${name}.json`;
+  const response = await fetch(file);
+  if (!response.ok) throw new Error(`${file} returned HTTP ${response.status}`);
+  try {
+    return await response.json();
+  } catch (error) {
+    throw new Error(`${file}: ${error.message}`);
   }
 }
 

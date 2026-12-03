@@ -496,8 +496,9 @@ impl TileMeshes {
         let projection = Projection::world(settings);
         let elevation_scale = projection.elevation_scale();
         let water_offset = projection.water_offset(tile.id);
-        let steepness = layout.map.terrain.slope_exaggeration / METERS_PER_DEGREE as f32;
-        let light = Vec3::new(-1.0, 2.0, -1.0).normalize();
+        let style = &layout.map.terrain;
+        let steepness = style.slope_exaggeration / METERS_PER_DEGREE as f32;
+        let light = Vec3::from_array(style.light).normalize();
         let mut peak = 0.0_f32;
         let mut land = Vec::new();
         let mut water = Vec::new();
@@ -519,14 +520,14 @@ impl TileMeshes {
                 for point in points {
                     peak = peak.max(point.y);
                 }
-                // Light each vertex by its own slope, so brightness blends across faces.
+                // Light each vertex by its own normal, so brightness blends across faces.
+                // Normals and light point east, north, and up.
                 let factors = if height == LAND_OFFSET {
                     indices.map(|i| {
                         let [east, north] = tile.terrain.slopes[i as usize];
                         let normal =
-                            Vec3::new(-east * steepness, 1.0, north * steepness).normalize();
-                        1.0 + layout.map.terrain.shading_strength
-                            * (normal.dot(light) / light.y - 1.0).clamp(-1.0, 1.0)
+                            Vec3::new(-east * steepness, -north * steepness, 1.0).normalize();
+                        style.ambient + (1.0 - style.ambient) * normal.dot(light).max(0.0)
                     })
                 } else {
                     [1.0; 3]
@@ -862,10 +863,13 @@ mod tests {
 
     #[test]
     fn terrain_keeps_shaded_colors() {
-        let mut settings = config::load(config::Kind::Dark).unwrap();
+        let mut settings = config::fixture(config::Kind::Dark);
         // The expected colors were captured with these values, whatever the map uses now.
-        settings.layout.map.terrain.slope_exaggeration = 57.186;
-        settings.layout.map.terrain.shading_strength = 0.35;
+        settings.layout.map.terrain = config::Terrain {
+            slope_exaggeration: 57.186,
+            light: [-1.0, 1.0, 2.0],
+            ambient: 0.65,
+        };
         // Slopes facing away from and toward the light, with 3,000 m of relief per degree.
         let tile = fixture(
             &[
@@ -881,8 +885,8 @@ mod tests {
             .map(|face| face[0].color)
             .collect();
         for (color, expected) in colors.iter().zip([
-            [0.0587504, 0.1338993, 0.06946056, 1.0],
-            [0.20060438, 0.14682408, 0.10816943, 1.0],
+            [0.0550678, 0.1255063, 0.0651067, 1.0],
+            [0.1982948, 0.1451337, 0.1069241, 1.0],
         ]) {
             for (channel, expected) in color.iter().zip(expected) {
                 assert!((channel - expected).abs() < 1e-6);
@@ -897,8 +901,27 @@ mod tests {
     }
 
     #[test]
+    fn light_sets_bright_side() {
+        let mut settings = config::fixture(config::Kind::Dark);
+        // Slopes facing northwest and southeast, meeting at sea level.
+        let tile = fixture(
+            &[
+                [[0.0, 0.0, 0.0], [1.0, 0.0, 1000.0], [0.0, 1.0, -1000.0]],
+                [[0.0, 0.0, 0.0], [1.0, 0.0, -1000.0], [0.0, 1.0, 1000.0]],
+            ],
+            &[],
+        );
+        for (light, bright, dark) in [([-1.0, 1.0, 2.0], 0, 1), ([1.0, -1.0, 2.0], 1, 0)] {
+            settings.layout.map.terrain.light = light;
+            let meshes = TileMeshes::build(&tile, &settings).meshes;
+            let green = |face: usize| meshes[0].triangles[face][0].color[1];
+            assert!(green(bright) > green(dark));
+        }
+    }
+
+    #[test]
     fn terrain_shades_smoothly() {
-        let settings = config::load(config::Kind::Dark).unwrap();
+        let settings = config::fixture(config::Kind::Dark);
         // A ridge whose two slopes meet along the edge from [0, 0] to [0, 1].
         let mut tile = fixture(&[], &[]);
         tile.terrain = Rc::new(Terrain::fixture(Mesh {
@@ -920,7 +943,7 @@ mod tests {
 
     #[test]
     fn event_places_outrank_names() {
-        let settings = config::load(config::Kind::Dark).unwrap();
+        let settings = config::fixture(config::Kind::Dark);
         let place = |id: &str, longitude| Place {
             id: id.into(),
             label: id.into(),
@@ -1000,7 +1023,7 @@ mod tests {
 
     #[test]
     fn only_cities_have_dots() {
-        let settings = config::load(config::Kind::Dark).unwrap();
+        let settings = config::fixture(config::Kind::Dark);
         let composition = Composition {
             title: String::new(),
             strand: Vec::new(),
@@ -1059,7 +1082,7 @@ mod tests {
 
     #[test]
     fn grid_covers_world_without_tiles() {
-        let mut settings = config::load(config::Kind::Dark).unwrap();
+        let mut settings = config::fixture(config::Kind::Dark);
         settings.layout.map.grid.step_degrees = 30;
         let composition = Composition {
             title: String::new(),
@@ -1107,7 +1130,7 @@ mod tests {
 
     #[test]
     fn debug_outlines_tiles() {
-        let settings = config::load(config::Kind::Dark).unwrap();
+        let settings = config::fixture(config::Kind::Dark);
         let composition = Composition {
             title: String::new(),
             strand: Vec::new(),
@@ -1169,9 +1192,9 @@ mod tests {
     #[test]
     fn terrain_uses_vertex_colors() {
         for kind in [config::Kind::Light, config::Kind::Dark] {
-            let mut settings = config::load(kind).unwrap();
-            let shading = settings.layout.map.terrain.shading_strength;
-            settings.layout.map.terrain.shading_strength = 0.0;
+            let mut settings = config::fixture(kind);
+            let terrain = &mut settings.layout.map.terrain;
+            let ambient = std::mem::replace(&mut terrain.ambient, 1.0);
             let land = settings.theme.colors.land.linear;
             let foothill = settings.theme.colors.foothill.linear;
             let highland = settings.theme.colors.highland.linear;
@@ -1262,7 +1285,7 @@ mod tests {
                     .all(|vertex| vertex.color == settings.theme.colors.water.linear)
             );
 
-            settings.layout.map.terrain.shading_strength = shading;
+            settings.layout.map.terrain.ambient = ambient;
             let lit = build_scene(&settings);
             let lit_fills: Vec<_> = lit
                 .scene
@@ -1294,7 +1317,9 @@ mod tests {
 
     #[test]
     fn map_layers_align() {
-        let settings = config::load(config::Kind::Dark).unwrap();
+        let mut settings = config::fixture(config::Kind::Dark);
+        // Leave land unlit, to tell the layers apart by their exact colors.
+        settings.layout.map.terrain.ambient = 1.0;
         let colors = &settings.theme.colors;
 
         let viewport = Vec2::new(800.0, 600.0);
@@ -1371,7 +1396,7 @@ mod tests {
 
     #[test]
     fn timeline_preserves_time_and_gap() {
-        let settings = config::load(config::Kind::Dark).unwrap();
+        let settings = config::fixture(config::Kind::Dark);
         let layout = &settings.layout;
 
         let entries: Vec<_> = [0.0, 0.0, 0.01, 1.0, 10.0, 40.0]
@@ -1415,7 +1440,7 @@ mod tests {
 
     #[test]
     fn time_separates_same_place() {
-        let settings = config::load(config::Kind::Dark).unwrap();
+        let settings = config::fixture(config::Kind::Dark);
         let layout = &settings.layout;
         let colors = &settings.theme.colors;
         let opacity = &settings.theme.opacity;
@@ -1586,7 +1611,7 @@ mod tests {
 
     #[test]
     fn selected_unknown_stays_on_hud() {
-        let settings = config::load(config::Kind::Dark).unwrap();
+        let settings = config::fixture(config::Kind::Dark);
 
         let composition = Composition {
             title: "Example".into(),
